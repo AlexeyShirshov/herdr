@@ -277,9 +277,57 @@ fn is_unicode_format_control(character: char) -> bool {
 
 fn command_output_text(output: &[u8]) -> Option<String> {
     let output = String::from_utf8_lossy(output);
-    let output = strip_terminal_control_sequences(output.as_bytes());
+    let output = strip_non_sgr_terminal_control_sequences(output.as_bytes());
     let output = String::from_utf8_lossy(&output);
-    output.lines().next_back().and_then(sanitize_status_text)
+    output
+        .lines()
+        .next_back()
+        .and_then(sanitize_command_status_text)
+}
+
+/// Like `sanitize_status_text`, but preserves well-formed SGR sequences
+/// (`ESC [ params m`, validated by the stripping pass) so the client can
+/// colorize the status text. The 80-char cap counts visible chars only.
+fn sanitize_command_status_text(value: &str) -> Option<String> {
+    let mut output = String::new();
+    let mut visible = 0_usize;
+    let mut chars = value.trim().chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\x1b' {
+            if chars.peek() != Some(&'[') {
+                continue;
+            }
+            chars.next();
+            let mut params = String::new();
+            let mut terminated = false;
+            for parameter in chars.by_ref() {
+                if parameter == 'm' {
+                    terminated = true;
+                    break;
+                }
+                if parameter == ';' || parameter.is_ascii_digit() {
+                    params.push(parameter);
+                } else {
+                    break;
+                }
+            }
+            if terminated {
+                output.push_str("\x1b[");
+                output.push_str(&params);
+                output.push('m');
+            }
+            continue;
+        }
+        if character.is_control() || is_unicode_format_control(character) {
+            continue;
+        }
+        if visible >= MAX_STATUS_TEXT_CHARS {
+            break;
+        }
+        output.push(character);
+        visible += 1;
+    }
+    (visible > 0).then_some(output)
 }
 
 #[derive(Clone, Copy)]
@@ -292,10 +340,11 @@ enum ControlSequenceState {
     StString,
 }
 
-fn strip_terminal_control_sequences(value: &[u8]) -> Vec<u8> {
+fn strip_non_sgr_terminal_control_sequences(value: &[u8]) -> Vec<u8> {
     use ControlSequenceState::*;
 
     let mut output = Vec::with_capacity(value.len());
+    let mut csi: Vec<u8> = Vec::new();
     let mut state = Text;
     for &byte in value {
         state = match (state, byte) {
@@ -304,7 +353,11 @@ fn strip_terminal_control_sequences(value: &[u8]) -> Vec<u8> {
                 output.push(byte);
                 Text
             }
-            (Escape, b'[') => Csi,
+            (Escape, b'[') => {
+                csi.clear();
+                csi.extend_from_slice(b"\x1b[");
+                Csi
+            }
             (Escape, b']') => Osc,
             (Escape, b'P' | b'X' | b'^' | b'_') => StString,
             (Escape, 0x20..=0x2f) => EscapeIntermediate,
@@ -325,9 +378,25 @@ fn strip_terminal_control_sequences(value: &[u8]) -> Vec<u8> {
                 output.push(byte);
                 Text
             }
-            (Csi, 0x20..=0x3f) => Csi,
-            (Csi, 0x40..=0x7e) => Text,
-            (Csi, b'\x1b') => Escape,
+            (Csi, 0x20..=0x3f) => {
+                csi.push(byte);
+                Csi
+            }
+            (Csi, b'm') if csi[2..].iter().all(|b| b.is_ascii_digit() || *b == b';') => {
+                // Preserve well-formed SGR so the client can render colors.
+                output.extend_from_slice(&csi);
+                output.push(byte);
+                csi.clear();
+                Text
+            }
+            (Csi, 0x40..=0x7e) => {
+                csi.clear();
+                Text
+            }
+            (Csi, b'\x1b') => {
+                csi.clear();
+                Escape
+            }
             (Csi, b'\x18' | b'\x1a') => Text,
             (Csi, byte) if byte.is_ascii_control() => Csi,
             (Csi, _) => {
@@ -765,16 +834,21 @@ mod tests {
     fn command_output_uses_sanitized_last_line() {
         assert_eq!(
             command_output_text(b"old\n win\x1b[31mter\r\n"),
-            Some("winter".into())
+            Some("win\x1b[31mter".into())
         );
         assert_eq!(command_output_text(b"\r\n"), None);
     }
 
     #[test]
-    fn command_output_strips_ansi_style_sequences() {
+    fn command_output_preserves_sgr_style_sequences() {
         assert_eq!(
             command_output_text(b"\x1b[32mHELLO\x1b[0m"),
-            Some("HELLO".into())
+            Some("\x1b[32mHELLO\x1b[0m".into())
+        );
+        // Non-SGR CSI sequences are still dropped.
+        assert_eq!(
+            command_output_text(b"\x1b[2K\x1b[33mX\x1b[0m"),
+            Some("\x1b[33mX\x1b[0m".into())
         );
     }
 
@@ -791,7 +865,7 @@ mod tests {
         assert_eq!(command_output_text(b"\x1b[31m\x1b[0m"), None);
         assert_eq!(
             command_output_text(b"\x1b\x07[32mHELLO\x1b[0m"),
-            Some("HELLO".into())
+            Some("\x1b[32mHELLO\x1b[0m".into())
         );
         assert_eq!(
             command_output_text(b"\x1bPignored\x18VISIBLE"),
@@ -805,10 +879,13 @@ mod tests {
             command_output_text(b"\x1b]ignored\x1aVISIBLE"),
             Some("VISIBLE".into())
         );
-        assert_eq!(command_output_text(b"\xc2\x1b[31m\xa2"), Some("��".into()));
+        assert_eq!(
+            command_output_text(b"\xc2\x1b[31m\xa2"),
+            Some("�\x1b[31m�".into())
+        );
 
         let styled = format!("\x1b[38;2;1;2;3m{}\x1b[0m", "x".repeat(80));
-        assert_eq!(command_output_text(styled.as_bytes()), Some("x".repeat(80)));
+        assert_eq!(command_output_text(styled.as_bytes()), Some(styled));
     }
 
     #[test]

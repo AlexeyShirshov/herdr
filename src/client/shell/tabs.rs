@@ -223,9 +223,185 @@ pub(crate) fn render_tab_bar(
     render_tab_bar_status(buffer, area, snapshot, palette);
 }
 
+fn apply_sgr_parameters(params: &str, base: Style, style: &mut Style) {
+    if !params
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b';')
+    {
+        return;
+    }
+    let numbers: Vec<i64> = if params.is_empty() {
+        vec![0]
+    } else {
+        params
+            .split(';')
+            .map(|part| part.parse::<i64>().unwrap_or(0))
+            .collect()
+    };
+    let mut index = 0;
+    while index < numbers.len() {
+        let code = numbers[index];
+        match code {
+            0 => *style = base,
+            1 => *style = style.add_modifier(Modifier::BOLD),
+            2 => *style = style.add_modifier(Modifier::DIM),
+            3 => *style = style.add_modifier(Modifier::ITALIC),
+            4 => *style = style.add_modifier(Modifier::UNDERLINED),
+            5 => *style = style.add_modifier(Modifier::SLOW_BLINK),
+            6 => *style = style.add_modifier(Modifier::RAPID_BLINK),
+            22 => *style = style.remove_modifier(Modifier::BOLD | Modifier::DIM),
+            23 => *style = style.remove_modifier(Modifier::ITALIC),
+            24 => *style = style.remove_modifier(Modifier::UNDERLINED),
+            25 => *style = style.remove_modifier(Modifier::SLOW_BLINK | Modifier::RAPID_BLINK),
+            30..=37 | 90..=97 => {
+                use ratatui::style::Color;
+                let color = match code {
+                    30 => Color::Black,
+                    31 => Color::Red,
+                    32 => Color::Green,
+                    33 => Color::Yellow,
+                    34 => Color::Blue,
+                    35 => Color::Magenta,
+                    36 => Color::Cyan,
+                    37 => Color::Gray,
+                    90 => Color::DarkGray,
+                    91 => Color::LightRed,
+                    92 => Color::LightGreen,
+                    93 => Color::LightYellow,
+                    94 => Color::LightBlue,
+                    95 => Color::LightMagenta,
+                    96 => Color::LightCyan,
+                    _ => Color::White,
+                };
+                *style = style.fg(color);
+            }
+            39 => style.fg = base.fg,
+            38 | 48 => {
+                // Extended colors: only foreground is applied; background
+                // parameters are consumed but ignored (panel background).
+                let foreground = code == 38;
+                match numbers.get(index + 1).copied() {
+                    Some(5) => {
+                        if foreground {
+                            if let Some(&value) = numbers.get(index + 2) {
+                                *style = style
+                                    .fg(ratatui::style::Color::Indexed(value.clamp(0, 255) as u8));
+                            }
+                        }
+                        index += 2;
+                    }
+                    Some(2) => {
+                        if foreground {
+                            if let (Some(&r), Some(&g), Some(&b)) = (
+                                numbers.get(index + 2),
+                                numbers.get(index + 3),
+                                numbers.get(index + 4),
+                            ) {
+                                *style = style.fg(ratatui::style::Color::Rgb(
+                                    r.clamp(0, 255) as u8,
+                                    g.clamp(0, 255) as u8,
+                                    b.clamp(0, 255) as u8,
+                                ));
+                            }
+                        }
+                        index += 4;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
+/// Parses SGR escape sequences in custom tab-bar command text into
+/// styled spans on top of `base`. Non-SGR escape sequences and other
+/// control characters are dropped; plain text yields a single span.
+fn tab_status_spans(text: &str, base: Style) -> Vec<(String, Style)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut spans = Vec::new();
+    let mut current = String::new();
+    let mut style = base;
+    let mut index = 0;
+    while index < chars.len() {
+        let character = chars[index];
+        if character != '\x1b' {
+            if !character.is_control() {
+                current.push(character);
+            }
+            index += 1;
+            continue;
+        }
+        let Some(&next) = chars.get(index + 1) else {
+            break;
+        };
+        if next == '[' {
+            let mut end = index + 2;
+            let mut params = String::new();
+            while end < chars.len() && ('\x20'..='\x3f').contains(&chars[end]) {
+                params.push(chars[end]);
+                end += 1;
+            }
+            if end >= chars.len() {
+                break;
+            }
+            let final_character = chars[end];
+            if ('\x40'..='\x7e').contains(&final_character) {
+                if final_character == 'm' {
+                    if !current.is_empty() {
+                        spans.push((std::mem::take(&mut current), style));
+                    }
+                    apply_sgr_parameters(&params, base, &mut style);
+                }
+                index = end + 1;
+            } else {
+                index = end;
+            }
+            continue;
+        }
+        if next == ']' {
+            let mut end = index + 2;
+            while end < chars.len() {
+                if chars[end] == '\x07' {
+                    end += 1;
+                    break;
+                }
+                if chars[end] == '\x1b' && chars.get(end + 1) == Some(&'\\') {
+                    end += 2;
+                    break;
+                }
+                end += 1;
+            }
+            index = end;
+            continue;
+        }
+        let mut end = index + 1;
+        while end < chars.len() && ('\x20'..='\x2f').contains(&chars[end]) {
+            end += 1;
+        }
+        if end < chars.len() && ('\x30'..='\x7e').contains(&chars[end]) {
+            end += 1;
+        }
+        index = end;
+    }
+    if !current.is_empty() {
+        spans.push((current, style));
+    }
+    spans
+}
+
+fn tab_status_visible_width(text: &str) -> u16 {
+    tab_status_spans(text, Style::default())
+        .iter()
+        .fold(0u16, |width, (span, _style)| {
+            width.saturating_add(display_width(span))
+        })
+}
+
 pub(crate) fn tab_bar_status_width(snapshot: &ClientShellSnapshot) -> u16 {
     let content = snapshot.tab_bar_right.iter().fold(0u16, |width, segment| {
-        width.saturating_add(display_width(&segment.text))
+        width.saturating_add(tab_status_visible_width(&segment.text))
     });
     let separators = snapshot.tab_bar_right.len().saturating_sub(1);
     content.saturating_add(
@@ -277,7 +453,7 @@ fn render_tab_bar_status(
             );
             x = x.saturating_add(separator_width);
         }
-        let width = display_width(&segment.text);
+        let width = tab_status_visible_width(&segment.text);
         let style = if segment.accent {
             Style::default()
                 .fg(panel_contrast_fg(palette))
@@ -286,8 +462,18 @@ fn render_tab_bar_status(
         } else {
             Style::default().fg(palette.overlay1).bg(palette.panel_bg)
         };
-        put_text(buffer, x, area.y, width, &segment.text, style);
-        x = x.saturating_add(width);
+        let mut remaining = width;
+        for (span_text, span_style) in tab_status_spans(&segment.text, style) {
+            if remaining == 0 {
+                break;
+            }
+            let span_width = display_width(&span_text).min(remaining);
+            if span_width > 0 {
+                put_text(buffer, x, area.y, span_width, &span_text, span_style);
+            }
+            x = x.saturating_add(span_width);
+            remaining = remaining.saturating_sub(span_width);
+        }
     }
 }
 
@@ -381,7 +567,48 @@ fn tab_label(tab: &ClientShellTab) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::max_tab_scroll;
+    use super::{max_tab_scroll, tab_status_spans, tab_status_visible_width};
+
+    #[test]
+    fn tab_status_sgr_colors_only_the_styled_span() {
+        use ratatui::style::{Color, Modifier, Style};
+        let base = Style::default().fg(Color::Gray);
+        let spans = tab_status_spans("\x1b[33m\u{f0a0}\x1b[0m Disk", base);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].0, "\u{f0a0}");
+        assert_eq!(spans[0].1.fg, Some(Color::Yellow));
+        assert_eq!(spans[1].0, " Disk");
+        assert_eq!(spans[1].1.fg, Some(Color::Gray));
+        assert!(!spans[1].1.add_modifier.contains(Modifier::BOLD));
+        // Plain text is a single base-styled span, as before.
+        let plain = tab_status_spans("Disk", base);
+        assert_eq!(plain, vec![("Disk".to_owned(), base)]);
+        assert_eq!(tab_status_visible_width("\x1b[33m\u{f0a0}\x1b[0m Disk"), 6);
+    }
+
+    #[test]
+    fn tab_status_sgr_blink_bold_and_extended_colors() {
+        use ratatui::style::{Color, Modifier, Style};
+        let base = Style::default().fg(Color::Gray);
+        let spans = tab_status_spans("\x1b[5;31mX\x1b[0mY", base);
+        assert_eq!(spans[0].0, "X");
+        assert_eq!(spans[0].1.fg, Some(Color::Red));
+        assert!(spans[0].1.add_modifier.contains(Modifier::SLOW_BLINK));
+        assert_eq!(spans[1].0, "Y");
+        assert!(!spans[1].1.add_modifier.contains(Modifier::SLOW_BLINK));
+
+        let spans = tab_status_spans("\x1b[1;38;5;171mA\x1b[38;2;1;2;3mB\x1b[39mC", base);
+        assert_eq!(spans[0].1.fg, Some(Color::Indexed(171)));
+        assert!(spans[0].1.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[1].1.fg, Some(Color::Rgb(1, 2, 3)));
+        assert!(spans[1].1.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[2].1.fg, Some(Color::Gray));
+
+        // Bright basic color and unknown/malformed sequences are safe.
+        let spans = tab_status_spans("\x1b[92mG\x1b[999mH\x1b[31", base);
+        assert_eq!(spans[0].1.fg, Some(Color::LightGreen));
+        assert_eq!(spans[1].0, "H");
+    }
 
     #[test]
     fn trailing_scroll_limit_accounts_for_full_widths_and_separators() {
