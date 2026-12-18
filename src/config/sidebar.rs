@@ -102,6 +102,41 @@ pub struct SidebarTokenStyle {
     pub fg: Option<SidebarTokenColor>,
     pub bold: Option<bool>,
     pub dim: Option<bool>,
+    pub blink: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SidebarTokenAlign {
+    #[default]
+    Left,
+    Right,
+}
+
+impl Serialize for SidebarTokenAlign {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for SidebarTokenAlign {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match String::deserialize(deserializer)?.as_str() {
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            _ => Err(serde::de::Error::custom(
+                "sidebar token align must be \"left\" or \"right\"",
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +154,7 @@ pub enum AgentSidebarToken {
     Styled {
         token: Box<AgentSidebarToken>,
         style: SidebarTokenStyle,
+        align: SidebarTokenAlign,
         rules: Vec<SidebarTokenRule>,
     },
 }
@@ -134,6 +170,7 @@ pub enum SpaceSidebarToken {
     Styled {
         token: Box<SpaceSidebarToken>,
         style: SidebarTokenStyle,
+        align: SidebarTokenAlign,
         rules: Vec<SidebarTokenRule>,
     },
 }
@@ -152,6 +189,13 @@ impl AgentSidebarToken {
             token => (token, SidebarTokenStyle::default()),
         }
     }
+
+    pub(crate) fn align(&self) -> SidebarTokenAlign {
+        match self {
+            Self::Styled { align, .. } => *align,
+            _ => SidebarTokenAlign::Left,
+        }
+    }
 }
 
 impl SpaceSidebarToken {
@@ -168,6 +212,13 @@ impl SpaceSidebarToken {
             token => (token, SidebarTokenStyle::default()),
         }
     }
+
+    pub(crate) fn align(&self) -> SidebarTokenAlign {
+        match self {
+            Self::Styled { align, .. } => *align,
+            _ => SidebarTokenAlign::Left,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -181,6 +232,10 @@ struct RawStyledSidebarToken {
     #[serde(default)]
     dim: Option<bool>,
     #[serde(default)]
+    blink: Option<bool>,
+    #[serde(default)]
+    align: Option<SidebarTokenAlign>,
+    #[serde(default)]
     rules: Vec<SidebarTokenRule>,
 }
 
@@ -192,9 +247,19 @@ enum RawSidebarToken {
 }
 
 impl RawSidebarToken {
-    fn parts(self) -> Result<(String, Option<SidebarTokenStyle>, Vec<SidebarTokenRule>), String> {
+    fn parts(
+        self,
+    ) -> Result<
+        (
+            String,
+            Option<SidebarTokenStyle>,
+            Vec<SidebarTokenRule>,
+            SidebarTokenAlign,
+        ),
+        String,
+    > {
         match self {
-            Self::Plain(token) => Ok((token, None, Vec::new())),
+            Self::Plain(token) => Ok((token, None, Vec::new(), SidebarTokenAlign::Left)),
             Self::Styled(token) => {
                 if token.rules.len() > 16 {
                     return Err("sidebar tokens may contain at most 16 rules".into());
@@ -210,8 +275,10 @@ impl RawSidebarToken {
                         fg: token.fg,
                         bold: token.bold,
                         dim: token.dim,
+                        blink: token.blink,
                     }),
                     token.rules,
+                    token.align.unwrap_or_default(),
                 ))
             }
         }
@@ -244,6 +311,7 @@ where
 fn serialize_styled_token<S>(
     name: String,
     style: SidebarTokenStyle,
+    align: SidebarTokenAlign,
     rules: &[SidebarTokenRule],
     serializer: S,
 ) -> Result<S::Ok, S::Error>
@@ -261,6 +329,12 @@ where
     }
     if let Some(dim) = style.dim {
         map.serialize_entry("dim", &dim)?;
+    }
+    if let Some(blink) = style.blink {
+        map.serialize_entry("blink", &blink)?;
+    }
+    if align != SidebarTokenAlign::Left {
+        map.serialize_entry("align", &align)?;
     }
     if !rules.is_empty() {
         map.serialize_entry("rules", rules)?;
@@ -305,8 +379,9 @@ impl Serialize for AgentSidebarToken {
             Self::Styled {
                 token,
                 style,
+                align,
                 rules,
-            } => serialize_styled_token(agent_token_name(token), *style, rules, serializer),
+            } => serialize_styled_token(agent_token_name(token), *style, *align, rules, serializer),
             token => serializer.serialize_str(&agent_token_name(token)),
         }
     }
@@ -323,7 +398,7 @@ impl<'de> Deserialize<'de> for AgentSidebarToken {
     where
         D: serde::Deserializer<'de>,
     {
-        let (value, style, rules) = RawSidebarToken::deserialize(deserializer)?
+        let (value, style, rules, align) = RawSidebarToken::deserialize(deserializer)?
             .parts()
             .map_err(serde::de::Error::custom)?;
         let token = parse_sidebar_token(
@@ -344,6 +419,7 @@ impl<'de> Deserialize<'de> for AgentSidebarToken {
         Ok(style.map_or(token.clone(), |style| Self::Styled {
             token: Box::new(token),
             style,
+            align,
             rules,
         }))
     }
@@ -358,8 +434,9 @@ impl Serialize for SpaceSidebarToken {
             Self::Styled {
                 token,
                 style,
+                align,
                 rules,
-            } => serialize_styled_token(space_token_name(token), *style, rules, serializer),
+            } => serialize_styled_token(space_token_name(token), *style, *align, rules, serializer),
             token => serializer.serialize_str(&space_token_name(token)),
         }
     }
@@ -376,7 +453,7 @@ impl<'de> Deserialize<'de> for SpaceSidebarToken {
     where
         D: serde::Deserializer<'de>,
     {
-        let (value, style, rules) = RawSidebarToken::deserialize(deserializer)?
+        let (value, style, rules, align) = RawSidebarToken::deserialize(deserializer)?
             .parts()
             .map_err(serde::de::Error::custom)?;
         let token = parse_sidebar_token(
@@ -393,6 +470,7 @@ impl<'de> Deserialize<'de> for SpaceSidebarToken {
         Ok(style.map_or(token.clone(), |style| Self::Styled {
             token: Box::new(token),
             style,
+            align,
             rules,
         }))
     }
@@ -613,7 +691,7 @@ rows = [[{ token = "git_status", fg = "#ff00aa" }], [{ token = "$jj", bold = tru
     fn conditional_sidebar_rules_round_trip() {
         let input = r##"
 [agents]
-rows = [[{ token = "machine", fg = "#fff", rules = [{ equals = "Local", fg = "#f00" }, { starts_with = "fed", ignore_case = true, bold = true }] }]]
+rows = [[{ token = "machine", fg = "#fff", blink = true, rules = [{ equals = "Local", fg = "#f00", blink = false }, { starts_with = "fed", ignore_case = true, bold = true }] }]]
 [agents.rows_by_agent]
 pi = [[{ token = "$load", rules = [{ gt = 80, dim = false }, { lt = 20.5, dim = true }] }]]
 [spaces]
@@ -622,6 +700,23 @@ rows = [[{ token = "$status", rules = [{ contains = "error", bold = true }] }]]
         let config: SidebarConfig = toml::from_str(input).expect("conditional sidebar config");
         let encoded = toml::to_string(&config).unwrap();
         assert!(encoded.contains("rules"));
+        assert!(encoded.contains("blink"));
+        assert_eq!(toml::from_str::<SidebarConfig>(&encoded).unwrap(), config);
+    }
+
+    #[test]
+    fn sidebar_token_align_right_round_trips_and_defaults_left() {
+        let input = r##"
+[spaces]
+rows = [["branch", "git_status", { token = "$disk_size", align = "right" }], ["workspace", { token = "$load", align = "left" }]]
+"##;
+        let config: SidebarConfig = toml::from_str(input).unwrap();
+        let row = &config.spaces.rows[0];
+        assert_eq!(row[0].align(), SidebarTokenAlign::Left);
+        assert_eq!(row[2].align(), SidebarTokenAlign::Right);
+        assert_eq!(config.spaces.rows[1][1].align(), SidebarTokenAlign::Left);
+        let encoded = toml::to_string(&config).unwrap();
+        assert!(encoded.contains("align = \"right\""), "{encoded}");
         assert_eq!(toml::from_str::<SidebarConfig>(&encoded).unwrap(), config);
     }
 
@@ -667,6 +762,7 @@ rows = [[{ token = "$status", rules = [{ contains = "error", bold = true }] }]]
             r##"{ token = "workspace", fg = "red" }"##,
             r##"{ token = "workspace", fg = "#abcd" }"##,
             r##"{ token = "workspace", underline = true }"##,
+            r##"{ token = "workspace", align = "center" }"##,
         ] {
             let input = format!("[ui.sidebar.agents]\nrows = [[{entry}]]\n");
             assert!(

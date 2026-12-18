@@ -1,12 +1,13 @@
 use crate::config::{
-    AgentSidebarToken, AgentsSidebarConfig, SidebarTokenStyle, SpaceSidebarToken,
-    SpacesSidebarConfig,
+    AgentSidebarToken, AgentsSidebarConfig, SidebarTokenAlign, SidebarTokenStyle,
+    SpaceSidebarToken, SpacesSidebarConfig,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedToken {
     pub kind: ResolvedTokenKind,
     pub style: SidebarTokenStyle,
+    pub align: SidebarTokenAlign,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,13 +43,13 @@ impl ResolvedTokenKind {
 }
 
 impl ResolvedToken {
-    fn new(kind: ResolvedTokenKind, style: SidebarTokenStyle) -> Self {
-        Self { kind, style }
+    fn new(kind: ResolvedTokenKind, style: SidebarTokenStyle, align: SidebarTokenAlign) -> Self {
+        Self { kind, style, align }
     }
 
     #[cfg(test)]
     pub(super) fn unstyled(kind: ResolvedTokenKind) -> Self {
-        Self::new(kind, SidebarTokenStyle::default())
+        Self::new(kind, SidebarTokenStyle::default(), SidebarTokenAlign::Left)
     }
 }
 
@@ -113,7 +114,7 @@ pub(crate) fn agent_rows(
                     let style = kind
                         .text_value()
                         .map_or(Some(style), |value| configured.style_for_value(value))?;
-                    Some(ResolvedToken::new(kind, style))
+                    Some(ResolvedToken::new(kind, style, configured.align()))
                 })
                 .collect::<Vec<_>>();
             (!resolved.is_empty()).then_some(resolved)
@@ -169,7 +170,7 @@ pub(crate) fn space_rows(
                     let style = kind
                         .text_value()
                         .map_or(Some(style), |value| configured.style_for_value(value))?;
-                    Some(ResolvedToken::new(kind, style))
+                    Some(ResolvedToken::new(kind, style, configured.align()))
                 })
                 .collect::<Vec<_>>();
             (!resolved.is_empty()).then_some(resolved)
@@ -296,6 +297,118 @@ rows = [[{ token = "workspace", rules = [{ equals = "long-workspace-name", fg = 
                 .sub_modifier
                 .contains(Modifier::BOLD | Modifier::DIM));
         }
+    }
+
+    #[test]
+    fn blink_token_style_reaches_rendered_span() {
+        use ratatui::style::{Color, Modifier, Style};
+        let config: AgentsSidebarConfig = toml::from_str(
+            r##"
+rows = [[{ token = "$load", blink = false, rules = [{ gt = 80, fg = "#f00", blink = true }] }]]
+"##,
+        )
+        .unwrap();
+        let mut entry = entry();
+        for (value, blinking) in [("90", true), ("70", false)] {
+            entry.tokens.insert("load".into(), value.into());
+            let rows = agent_rows(&config, context(&entry), "working");
+            assert_eq!(rows[0][0].style.blink, Some(blinking));
+            let theme = Style::default();
+            let spans = super::super::resolved_token_spans(
+                &rows[0],
+                ("*", theme),
+                theme,
+                theme,
+                theme,
+                theme,
+                &super::super::Palette::catppuccin(),
+                40,
+            );
+            assert_eq!(
+                spans[0].style.add_modifier.contains(Modifier::SLOW_BLINK),
+                blinking
+            );
+            if blinking {
+                assert_eq!(spans[0].style.fg, Some(Color::Rgb(255, 0, 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn right_aligned_token_ends_at_last_column_across_widths() {
+        use ratatui::style::Style;
+        let mut entry = entry();
+        entry
+            .tokens
+            .insert("disk_size".into(), "\u{f0a0} 8.8M".into());
+        let context = || SpaceTokenContext {
+            workspace: "repo",
+            branch: Some("main"),
+            state_text: "working",
+            ahead_behind: Some((1, 0)),
+            tokens: &entry.tokens,
+            suppress_git_details: false,
+        };
+        let total_width = |spans: &[ratatui::text::Span<'static>]| {
+            spans.iter().fold(0usize, |width, span| {
+                width + super::super::display_width(&span.content)
+            })
+        };
+
+        // With align="right" the token is flush with the last column.
+        let config: SpacesSidebarConfig = toml::from_str(
+            r##"rows = [["branch", "git_status", { token = "$disk_size", align = "right" }]]"##,
+        )
+        .unwrap();
+        let rows = space_rows(&config, context());
+        assert_eq!(rows[0][2].align, crate::config::SidebarTokenAlign::Right);
+        for width in [40_usize, 24, 16] {
+            let theme = Style::default();
+            let spans = super::super::resolved_token_spans(
+                &rows[0],
+                ("*", theme),
+                theme,
+                theme,
+                theme,
+                theme,
+                &super::super::Palette::catppuccin(),
+                width,
+            );
+            assert_eq!(total_width(&spans), width, "width={width}");
+            assert_eq!(spans.last().unwrap().content, "\u{f0a0} 8.8M");
+        }
+        // Narrow width: the left group truncates first, right stays flush.
+        let theme = Style::default();
+        let spans = super::super::resolved_token_spans(
+            &rows[0],
+            ("*", theme),
+            theme,
+            theme,
+            theme,
+            theme,
+            &super::super::Palette::catppuccin(),
+            12,
+        );
+        assert_eq!(total_width(&spans), 12);
+        assert!(spans.last().unwrap().content.ends_with('…'));
+
+        // Without align the row renders left-aligned exactly as before.
+        let plain: SpacesSidebarConfig =
+            toml::from_str(r##"rows = [["branch", "git_status", "$disk_size"]]"##).unwrap();
+        let rows = space_rows(&plain, context());
+        let theme = Style::default();
+        let spans = super::super::resolved_token_spans(
+            &rows[0],
+            ("*", theme),
+            theme,
+            theme,
+            theme,
+            theme,
+            &super::super::Palette::catppuccin(),
+            40,
+        );
+        assert_eq!(total_width(&spans), 16);
+        assert_eq!(spans.last().unwrap().content, "\u{f0a0} 8.8M");
     }
 
     #[test]

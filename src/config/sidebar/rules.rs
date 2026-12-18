@@ -45,6 +45,8 @@ struct RawRule {
     #[serde(skip_serializing_if = "Option::is_none")]
     dim: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    blink: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     hide: Option<bool>,
 }
 
@@ -99,6 +101,7 @@ impl TryFrom<RawRule> for SidebarTokenRule {
                 fg: raw.fg,
                 bold: raw.bold,
                 dim: raw.dim,
+                blink: raw.blink,
             },
         })
     }
@@ -111,6 +114,7 @@ impl From<SidebarTokenRule> for RawRule {
             fg: rule.style.fg,
             bold: rule.style.bold,
             dim: rule.style.dim,
+            blink: rule.style.blink,
             hide: rule.hide,
             ..Self::default()
         };
@@ -187,6 +191,7 @@ pub(super) fn matching_style(
                 fg: rule.style.fg.or(base.fg),
                 bold: rule.style.bold.or(base.bold),
                 dim: rule.style.dim.or(base.dim),
+                blink: rule.style.blink.or(base.blink),
             });
         }
     }

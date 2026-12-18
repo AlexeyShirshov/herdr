@@ -195,6 +195,26 @@ pub(crate) fn resolved_token_spans(
     let mut remaining = max_width
         .saturating_sub(separator_width + fixed_width)
         .saturating_sub(minimum);
+    // From the first align="right" token to the end of the row forms the
+    // right group; its flexible tokens are funded to full width first so
+    // overflow truncates the left group before the right one.
+    let right_start = resolved
+        .iter()
+        .position(|token| token.align == crate::config::SidebarTokenAlign::Right);
+    if let Some(right_start) = right_start {
+        let mut order: Vec<usize> = (right_start..resolved.len()).collect();
+        order.extend(0..right_start);
+        for index in order {
+            while remaining > 0 && budgets[index] > 0 && budgets[index] < flexible_widths[index] {
+                budgets[index] += 1;
+                remaining -= 1;
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        remaining = 0;
+    }
     while remaining > 0 {
         let mut grew = false;
         for (budget, width) in budgets.iter_mut().zip(&flexible_widths) {
@@ -212,26 +232,38 @@ pub(crate) fn resolved_token_spans(
         }
     }
 
-    let mut spans = Vec::new();
+    let mut left_spans = Vec::new();
+    let mut right_spans = Vec::new();
     for (position, index) in visible_indices.iter().copied().enumerate() {
         let token = &resolved[index];
+        let in_right_group = right_start.is_some_and(|start| index >= start);
+        let target = if in_right_group {
+            &mut right_spans
+        } else {
+            &mut left_spans
+        };
         if position > 0 {
-            let previous = &resolved[visible_indices[position - 1]];
-            spans.push(Span::styled(
-                tokens::separator(previous, token),
-                Style::default().fg(palette.overlay0),
-            ));
+            let previous_index = visible_indices[position - 1];
+            let boundary =
+                right_start.is_some_and(|start| previous_index < start && index >= start);
+            if !boundary {
+                let previous = &resolved[previous_index];
+                target.push(Span::styled(
+                    tokens::separator(previous, token),
+                    Style::default().fg(palette.overlay0),
+                ));
+            }
         }
         match &token.kind {
-            ResolvedTokenKind::StateIcon => spans.push(Span::styled(
+            ResolvedTokenKind::StateIcon => target.push(Span::styled(
                 state_icon.0.to_string(),
                 apply_token_style(state_icon.1, token.style),
             )),
-            ResolvedTokenKind::StateText(text) => spans.push(Span::styled(
+            ResolvedTokenKind::StateText(text) => target.push(Span::styled(
                 truncate_end(text, budgets[index]),
                 apply_token_style(state_text_style, token.style),
             )),
-            ResolvedTokenKind::Workspace(text) => spans.push(Span::styled(
+            ResolvedTokenKind::Workspace(text) => target.push(Span::styled(
                 truncate_end(text, budgets[index]),
                 apply_token_style(workspace_style, token.style),
             )),
@@ -239,38 +271,60 @@ pub(crate) fn resolved_token_spans(
             | ResolvedTokenKind::Tab(text)
             | ResolvedTokenKind::Pane(text)
             | ResolvedTokenKind::Agent(text)
-            | ResolvedTokenKind::Branch(text) => spans.push(Span::styled(
+            | ResolvedTokenKind::Branch(text) => target.push(Span::styled(
                 truncate_end(text, budgets[index]),
                 apply_token_style(secondary_style, token.style),
             )),
             ResolvedTokenKind::GitStatus { ahead, behind } => {
                 if *ahead > 0 {
-                    spans.push(Span::styled(
+                    target.push(Span::styled(
                         format!("↑{ahead}"),
                         apply_token_style(Style::default().fg(palette.green), token.style),
                     ));
                 }
                 if *ahead > 0 && *behind > 0 {
-                    spans.push(Span::styled(
+                    target.push(Span::styled(
                         " ",
                         apply_token_style(Style::default(), token.style),
                     ));
                 }
                 if *behind > 0 {
-                    spans.push(Span::styled(
+                    target.push(Span::styled(
                         format!("↓{behind}"),
                         apply_token_style(Style::default().fg(palette.red), token.style),
                     ));
                 }
             }
             ResolvedTokenKind::TerminalTitle(text) | ResolvedTokenKind::Custom(text) => {
-                spans.push(Span::styled(
+                target.push(Span::styled(
                     truncate_end(text, budgets[index]),
                     apply_token_style(custom_style, token.style),
                 ));
             }
         }
     }
+    if right_spans.is_empty() {
+        return left_spans;
+    }
+    let span_width = |spans: &[Span<'static>]| {
+        spans
+            .iter()
+            .fold(0usize, |width, span| width + display_width(&span.content))
+    };
+    let left_width = span_width(&left_spans);
+    let right_width = span_width(&right_spans);
+    let mut padding = max_width.saturating_sub(left_width + right_width);
+    if !left_spans.is_empty() && padding == 0 {
+        padding = 1;
+    }
+    let mut spans = left_spans;
+    if padding > 0 {
+        spans.push(Span::styled(
+            " ".repeat(padding),
+            Style::default().fg(palette.overlay0),
+        ));
+    }
+    spans.extend(right_spans);
     spans
 }
 
@@ -290,6 +344,13 @@ fn apply_token_style(mut style: Style, patch: crate::config::SidebarTokenStyle) 
             style.add_modifier(Modifier::DIM)
         } else {
             style.remove_modifier(Modifier::DIM)
+        };
+    }
+    if let Some(blink) = patch.blink {
+        style = if blink {
+            style.add_modifier(Modifier::SLOW_BLINK)
+        } else {
+            style.remove_modifier(Modifier::SLOW_BLINK | Modifier::RAPID_BLINK)
         };
     }
     style
