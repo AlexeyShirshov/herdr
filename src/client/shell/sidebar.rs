@@ -269,13 +269,24 @@ pub(crate) fn render_sidebar(
 
     let entries = workspace_entries(snapshot, state.collapsed_groups);
     let entries = if state.hide_inactive_workspaces {
-        match active_workspace_index(snapshot, state) {
-            Some(active) => entries
-                .into_iter()
-                .filter(|entry| entry.index == active)
-                .collect(),
-            None => entries,
-        }
+        // Active means hosting at least one agent pane; the focused
+        // workspace (active_workspace_index) always stays visible so
+        // the user can see where they are. With no agents anywhere this
+        // degenerates to showing only the focused workspace.
+        let active = active_workspace_index(snapshot, state);
+        let with_agents = snapshot
+            .agents
+            .iter()
+            .map(|agent| agent.workspace_id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        entries
+            .into_iter()
+            .filter(|entry| {
+                let workspace = &snapshot.workspaces[entry.index];
+                Some(entry.index) == active
+                    || with_agents.contains(workspace.workspace_id.as_str())
+            })
+            .collect()
     } else {
         entries
     };

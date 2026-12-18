@@ -290,15 +290,36 @@ fn duplicate_repo_parents_remain_visible_and_focusable_when_collapsed() {
 }
 
 #[test]
-fn spaces_hide_toggle_button_filters_to_active_workspace() {
+fn spaces_hide_toggle_hides_workspaces_without_agents() {
     let mut projected = snapshot();
-    for index in 2..=3 {
+    for index in 2..=4 {
         let mut workspace = projected.workspaces[0].clone();
         workspace.workspace_id = format!("ws_{index}");
         workspace.number = index;
         workspace.label = format!("workspace-{index}");
         workspace.focused = false;
         projected.workspaces.push(workspace);
+    }
+    // ws_1 is focused but has no agent; ws_2/ws_4 host agents; ws_3 has none.
+    for workspace_id in ["ws_2", "ws_4"] {
+        let pane_id = format!("pane_{}", &workspace_id[3..]);
+        projected.agents.push(ClientShellAgent {
+            pane_id: pane_id.clone(),
+            workspace_id: workspace_id.into(),
+            tab_id: "tab_1".into(),
+            name: Some("opencode".into()),
+            display_agent: None,
+            agent: Some("opencode".into()),
+            title: None,
+            terminal_title: None,
+            terminal_title_stripped: None,
+            agent_status: AgentStatus::Idle,
+            state_change_seq: 1,
+            state_labels: Vec::new(),
+            tokens: Vec::new(),
+            focused: false,
+            agent_tabs: None,
+        });
     }
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     state.set_snapshot(Box::new(projected));
@@ -327,7 +348,7 @@ fn spaces_hide_toggle_button_filters_to_active_workspace() {
         Some('\u{f06e}'),
         "eye glyph fully inside the spaces header"
     );
-    assert_eq!(state.hits.workspaces.len(), 3);
+    assert_eq!(state.hits.workspaces.len(), 4);
     assert!(!state.hide_inactive_workspaces);
 
     // The geometry holds at several total widths.
@@ -380,8 +401,15 @@ fn spaces_hide_toggle_button_filters_to_active_workspace() {
     assert!(state.hide_inactive_workspaces);
 
     let frame = state.compose(106, 24).expect("filtered workspaces");
-    assert_eq!(state.hits.workspaces.len(), 1);
-    assert_eq!(state.hits.workspaces[0].workspace_id, "ws_1");
+    // Focused-without-agent (ws_1) plus agent-hosting (ws_2, ws_4) stay
+    // visible; ws_3 has no agents and is not focused, so it is hidden.
+    let visible = state
+        .hits
+        .workspaces
+        .iter()
+        .map(|hit| hit.workspace_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(visible, ["ws_1", "ws_2", "ws_4"]);
     let toggle = state.hits.spaces_hide_toggle;
     assert_eq!(
         rows_of(&frame)[toggle.y as usize]
@@ -391,16 +419,22 @@ fn spaces_hide_toggle_button_filters_to_active_workspace() {
         "eye-slash glyph while inactive spaces are hidden"
     );
 
-    // When the active workspace changes, the filter follows it.
+    // When focus moves to an agent-less workspace, that workspace joins
+    // the visible set and the previously focused agent-less one drops.
     let mut updated = state.snapshot.as_deref().expect("snapshot").clone();
     for workspace in &mut updated.workspaces {
-        workspace.focused = workspace.workspace_id == "ws_2";
+        workspace.focused = workspace.workspace_id == "ws_3";
     }
-    updated.focused_workspace_id = Some("ws_2".into());
+    updated.focused_workspace_id = Some("ws_3".into());
     state.set_snapshot(Box::new(updated));
     state.compose(106, 24).expect("refiltered workspaces");
-    assert_eq!(state.hits.workspaces.len(), 1);
-    assert_eq!(state.hits.workspaces[0].workspace_id, "ws_2");
+    let visible = state
+        .hits
+        .workspaces
+        .iter()
+        .map(|hit| hit.workspace_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(visible, ["ws_2", "ws_3", "ws_4"]);
 
     // Toggling off shows every workspace again.
     let toggle = state.hits.spaces_hide_toggle;
@@ -412,7 +446,7 @@ fn spaces_hide_toggle_button_filters_to_active_workspace() {
     })]);
     assert!(!state.hide_inactive_workspaces);
     state.compose(106, 24).expect("unfiltered workspaces");
-    assert_eq!(state.hits.workspaces.len(), 3);
+    assert_eq!(state.hits.workspaces.len(), 4);
 }
 
 #[test]
