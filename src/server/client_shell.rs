@@ -158,6 +158,58 @@ pub(super) fn snapshot_with_completions(
             state_labels.sort_by(|left, right| left.0.cmp(&right.0));
             let mut tokens = agent.tokens.into_iter().collect::<Vec<_>>();
             tokens.sort_by(|left, right| left.0.cmp(&right.0));
+            let agent_tabs = app
+                .state
+                .agent_tabs
+                .get(&pane_id)
+                .filter(|snapshot| {
+                    app.event_hub.agent_tabs_binding_is_current(
+                        &pane_id,
+                        &snapshot.instance_id,
+                        &snapshot.binding_id,
+                    )
+                })
+                .map(|snapshot| protocol::ClientShellAgentTabs {
+                    instance_id: snapshot.instance_id.clone(),
+                    binding_id: snapshot.binding_id.clone(),
+                    seq: snapshot.seq,
+                    active_session_id: snapshot.active_session_id.clone(),
+                    tabs: snapshot
+                        .tabs
+                        .iter()
+                        .map(|tab| protocol::ClientShellAgentTab {
+                            session_id: tab.session_id.clone(),
+                            title: tab.title.clone(),
+                            state: match tab.state {
+                                crate::api::schema::AgentTabState::Blocked => {
+                                    protocol::ClientShellAgentTabState::Blocked
+                                }
+                                crate::api::schema::AgentTabState::Working => {
+                                    protocol::ClientShellAgentTabState::Working
+                                }
+                                crate::api::schema::AgentTabState::Idle => {
+                                    protocol::ClientShellAgentTabState::Idle
+                                }
+                                crate::api::schema::AgentTabState::Unknown => {
+                                    protocol::ClientShellAgentTabState::Unknown
+                                }
+                            },
+                        })
+                        .collect(),
+                    result: snapshot.result.as_ref().map(|result| {
+                        protocol::ClientShellAgentTabResult {
+                            request_id: result.request_id.clone(),
+                            outcome: match result.outcome {
+                                crate::api::schema::AgentTabFocusOutcome::Focused => {
+                                    protocol::ClientShellAgentTabOutcome::Focused
+                                }
+                                crate::api::schema::AgentTabFocusOutcome::Failed => {
+                                    protocol::ClientShellAgentTabOutcome::Failed
+                                }
+                            },
+                        }
+                    }),
+                });
             protocol::ClientShellAgent {
                 pane_id,
                 workspace_id: agent.workspace_id,
@@ -173,6 +225,7 @@ pub(super) fn snapshot_with_completions(
                 state_labels,
                 tokens,
                 focused,
+                agent_tabs,
             }
         })
         .collect();

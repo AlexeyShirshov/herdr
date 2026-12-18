@@ -786,6 +786,82 @@ pub enum TabBarStatusSegment {
     Text(Option<String>),
 }
 
+/// Latest accepted OpenCode tab snapshot for one pane, kept only in memory.
+/// A snapshot is tied to the subscription binding that reported it; a newer
+/// binding replaces the previous owner wholesale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTabsSnapshot {
+    pub instance_id: String,
+    pub binding_id: String,
+    pub seq: u64,
+    pub active_session_id: Option<String>,
+    pub tabs: Vec<crate::api::schema::AgentTabReport>,
+    pub result: Option<crate::api::schema::AgentTabFocusResult>,
+}
+
+pub(crate) const MAX_AGENT_TABS_PER_PANE: usize = 256;
+pub(crate) const MAX_AGENT_TAB_TITLE_CHARS: usize = 256;
+
+impl AgentTabsSnapshot {
+    /// Validate one reported snapshot atomically against the live binding and
+    /// the previously accepted snapshot for that binding. Late or foreign
+    /// reports are rejected without touching stored state.
+    pub(crate) fn accept(
+        params: &crate::api::schema::PaneReportAgentTabsParams,
+        live_binding: Option<&(String, String)>,
+        stored: Option<&AgentTabsSnapshot>,
+    ) -> Result<AgentTabsSnapshot, &'static str> {
+        if params.instance_id.is_empty() || params.binding_id.is_empty() {
+            return Err("missing instance or binding id");
+        }
+        match live_binding {
+            Some((instance_id, binding_id))
+                if instance_id == &params.instance_id && binding_id == &params.binding_id => {}
+            _ => return Err("stale or unknown tab binding"),
+        }
+        if params.tabs.len() > MAX_AGENT_TABS_PER_PANE {
+            return Err("too many tabs");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for tab in &params.tabs {
+            if tab.session_id.is_empty() || !seen.insert(tab.session_id.clone()) {
+                return Err("duplicate or empty tab session id");
+            }
+        }
+        if let Some(active) = &params.active_session_id {
+            if !seen.contains(active) {
+                return Err("active session is not in tab list");
+            }
+        }
+        if let Some(previous) = stored {
+            if previous.binding_id == params.binding_id && params.seq <= previous.seq {
+                return Err("stale tab snapshot sequence");
+            }
+        }
+        if let Some(result) = &params.result {
+            if result.request_id.is_empty() {
+                return Err("missing result request id");
+            }
+        }
+        Ok(AgentTabsSnapshot {
+            instance_id: params.instance_id.clone(),
+            binding_id: params.binding_id.clone(),
+            seq: params.seq,
+            active_session_id: params.active_session_id.clone(),
+            tabs: params
+                .tabs
+                .iter()
+                .map(|tab| crate::api::schema::AgentTabReport {
+                    session_id: tab.session_id.clone(),
+                    title: tab.title.chars().take(MAX_AGENT_TAB_TITLE_CHARS).collect(),
+                    state: tab.state,
+                })
+                .collect(),
+            result: params.result.clone(),
+        })
+    }
+}
+
 pub struct AppState {
     pub terminals:
         std::collections::HashMap<crate::terminal::TerminalId, crate::terminal::TerminalState>,
@@ -826,6 +902,8 @@ pub struct AppState {
     pub agent_panel_sort: AgentPanelSort,
     /// Transient session-wide projection override for the built-in Agents view.
     pub agent_view_override: Option<crate::api::schema::AgentViewSetParams>,
+    /// Latest accepted OpenCode tab snapshots by public pane id (memory only).
+    pub(crate) agent_tabs: std::collections::HashMap<String, AgentTabsSnapshot>,
     pub sidebar_agents: crate::config::AgentsSidebarConfig,
     pub sidebar_spaces: crate::config::SpacesSidebarConfig,
     pub next_agent_state_change_seq: u64,
@@ -1068,6 +1146,7 @@ impl AppState {
             ),
             agent_panel_sort: AgentPanelSort::Spaces,
             agent_view_override: None,
+            agent_tabs: std::collections::HashMap::new(),
             sidebar_agents: crate::config::AgentsSidebarConfig::default(),
             sidebar_spaces: crate::config::SpacesSidebarConfig::default(),
             next_agent_state_change_seq: 0,
@@ -1324,6 +1403,85 @@ impl AppState {
 mod tests {
     use super::*;
     use crossterm::event::KeyEvent;
+
+    fn agent_tabs_params(
+        seq: u64,
+        binding: &str,
+        tabs: Vec<(&str, &str)>,
+        active: Option<&str>,
+    ) -> crate::api::schema::PaneReportAgentTabsParams {
+        use crate::api::schema::{AgentTabReport, AgentTabState};
+        crate::api::schema::PaneReportAgentTabsParams {
+            pane_id: "w1:p1".into(),
+            source: Some("herdr:opencode".into()),
+            instance_id: "inst-1".into(),
+            binding_id: binding.into(),
+            seq,
+            active_session_id: active.map(str::to_string),
+            tabs: tabs
+                .into_iter()
+                .map(|(session_id, title)| AgentTabReport {
+                    session_id: session_id.into(),
+                    title: title.into(),
+                    state: AgentTabState::Idle,
+                })
+                .collect(),
+            result: None,
+        }
+    }
+
+    #[test]
+    fn agent_tabs_accept_rejects_stale_seq_foreign_binding_and_bad_sets() {
+        let live = ("inst-1".to_string(), "bind-1".to_string());
+        let params = agent_tabs_params(
+            5,
+            "bind-1",
+            vec![("sess-a", "Alpha"), ("sess-b", "Beta")],
+            Some("sess-b"),
+        );
+        let accepted =
+            AgentTabsSnapshot::accept(&params, Some(&live), None).expect("valid snapshot");
+        assert_eq!(accepted.seq, 5);
+        assert_eq!(accepted.tabs.len(), 2);
+
+        // Same or older seq under the same binding is late and rejected.
+        let late = agent_tabs_params(
+            5,
+            "bind-1",
+            vec![("sess-a", "Alpha"), ("sess-b", "Beta")],
+            Some("sess-b"),
+        );
+        assert!(AgentTabsSnapshot::accept(&late, Some(&live), Some(&accepted)).is_err());
+
+        // A report from a previous binding never replaces the live owner.
+        let foreign = agent_tabs_params(
+            9,
+            "bind-old",
+            vec![("sess-a", "Alpha"), ("sess-b", "Beta")],
+            Some("sess-b"),
+        );
+        assert!(AgentTabsSnapshot::accept(&foreign, Some(&live), Some(&accepted)).is_err());
+
+        // Duplicate session ids and an unknown active session are rejected.
+        let dup = agent_tabs_params(
+            6,
+            "bind-1",
+            vec![("sess-a", "Alpha"), ("sess-a", "Again")],
+            Some("sess-a"),
+        );
+        assert!(AgentTabsSnapshot::accept(&dup, Some(&live), Some(&accepted)).is_err());
+        let bad_active =
+            agent_tabs_params(6, "bind-1", vec![("sess-a", "Alpha")], Some("sess-missing"));
+        assert!(AgentTabsSnapshot::accept(&bad_active, Some(&live), Some(&accepted)).is_err());
+
+        // A fresh binding restarts the sequence space and replaces the owner.
+        let live2 = ("inst-1".to_string(), "bind-2".to_string());
+        let reconnected = agent_tabs_params(1, "bind-2", vec![("sess-c", "Gamma")], Some("sess-c"));
+        let accepted2 = AgentTabsSnapshot::accept(&reconnected, Some(&live2), Some(&accepted))
+            .expect("new binding snapshot");
+        assert_eq!(accepted2.binding_id, "bind-2");
+        assert_eq!(accepted2.tabs[0].session_id, "sess-c");
+    }
 
     #[test]
     fn new_pane_size_uses_headless_size_before_first_view() {

@@ -7,7 +7,10 @@ const stateWaiters: Array<() => void> = [];
 let importCounter = 0;
 let holdConnections = false;
 let failConnections = false;
+let grantTabBinding = false;
 const connections: Array<() => void> = [];
+const subscriptionClients: Array<{ pushData: (text: string) => void }> = [];
+const subscriptionRequests: unknown[] = [];
 
 mock.module("node:net", () => ({
   default: {
@@ -18,6 +21,26 @@ mock.module("node:net", () => ({
         write(input: string) {
           if (client.destroyed) return;
           const request = JSON.parse(input.trim());
+          if (isRecord(request) && request.method === "events.subscribe") {
+            subscriptionClients.push(client);
+            subscriptionRequests.push(request);
+            if (grantTabBinding) {
+              const params = isRecord(request.params) ? request.params : {};
+              const subscriptions = Array.isArray(params.subscriptions) ? params.subscriptions : [];
+              const sub = isRecord(subscriptions[0]) ? subscriptions[0] : {};
+              queueMicrotask(() => client.pushData(`${JSON.stringify({
+                id: request.id,
+                result: {
+                  agent_tab_bindings: [{
+                    pane_id: sub.pane_id,
+                    instance_id: sub.instance_id,
+                    binding_id: "test-binding",
+                  }],
+                },
+              })}\n`));
+            }
+            return;
+          }
           requests.push(request);
           if (isRecord(request) && isRecord(request.params) && request.params.state !== undefined) {
             stateWaiters.shift()?.();
@@ -31,6 +54,10 @@ mock.module("node:net", () => ({
         },
         destroy() {
           client.destroyed = true;
+        },
+        pushData(text: string) {
+          const handler = handlers.get("data") as ((chunk: Buffer) => void) | undefined;
+          handler?.(Buffer.from(text));
         },
         emit(event: string) {
           handlers.get(event)?.();
@@ -50,7 +77,10 @@ beforeEach(() => {
   stateWaiters.length = 0;
   holdConnections = false;
   failConnections = false;
+  grantTabBinding = false;
   connections.length = 0;
+  subscriptionClients.length = 0;
+  subscriptionRequests.length = 0;
   process.env.HERDR_ENV = "1";
   process.env.HERDR_SOCKET_PATH = "test.sock";
   process.env.HERDR_PANE_ID = "test:p1";
@@ -699,5 +729,198 @@ test("V2 resends the latest state after a failed delivery", async () => {
   failConnections = false;
   await resend;
   expect(states().at(-1)).toBe("idle");
+  dispose();
+});
+
+function v2TabsApi() {
+  const sessions = new Map([
+    ["a", { id: "a", title: "Alpha" }],
+    ["b", { id: "b", title: "Beta" }],
+    ["child", { id: "child", parentID: "a", title: "Kid" }],
+  ]);
+  let route = { type: "session", sessionID: "a" };
+  let tabs = [
+    { sessionID: "a", active: true, busy: true },
+    { sessionID: "b", active: false, busy: false },
+  ];
+  const listeners = new Set<(event: unknown) => void>();
+  const permissions = new Map<string, Array<{ id: string }> | undefined>();
+  const forms = new Map<string, Array<{ id: string }> | undefined>();
+  const statuses = new Map<string, string>([["a", "running"], ["b", "idle"]]);
+  const focusCalls: string[] = [];
+  return {
+    api: {
+      ui: {
+        router: { current: () => route },
+        tabs: {
+          enabled: () => true,
+          list: () => tabs,
+          focus: (sessionID: string) => {
+            focusCalls.push(sessionID);
+            if (!tabs.some((tab) => tab.sessionID === sessionID)) return false;
+            tabs = tabs.map((tab) => ({ ...tab, active: tab.sessionID === sessionID }));
+            route = { type: "session", sessionID };
+            return true;
+          },
+        },
+      },
+      data: {
+        session: {
+          get: (id: string) => sessions.get(id),
+          family: (id: string) => id === "a" ? ["a", "child"] : [id],
+          status: (id: string) => statuses.get(id) ?? "idle",
+          permission: { list: (id: string) => permissions.get(id) },
+          form: { list: (id: string) => forms.get(id) },
+        },
+        listen: (handler: (event: unknown) => void) => {
+          listeners.add(handler);
+          return () => listeners.delete(handler);
+        },
+      },
+    },
+    focusCalls,
+    sessions,
+    permissions,
+    forms,
+    setTabs(next: typeof tabs) { tabs = next; },
+    pushSubscription(message: unknown) {
+      subscriptionClients.at(-1)?.pushData(`${JSON.stringify(message)}\n`);
+    },
+    subscriptionInstanceID() {
+      const request = subscriptionRequests.at(-1);
+      if (!isRecord(request) || !isRecord(request.params)) return undefined;
+      const subscriptions = request.params.subscriptions;
+      if (!Array.isArray(subscriptions) || !isRecord(subscriptions[0])) return undefined;
+      return subscriptions[0].instance_id;
+    },
+  };
+}
+
+const tabReports = () => requests.filter(
+  (request) => isRecord(request) && request.method === "pane.report_agent_tabs",
+);
+const tabReportParams = (request: unknown) =>
+  isRecord(request) && isRecord(request.params) ? request.params : {};
+async function waitFor(predicate: () => boolean, timeoutMs = 3000) {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error("waitFor timed out");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test("V2 reports all root tabs with titles, states, and the active session", async () => {
+  grantTabBinding = true;
+  const plugin = await loadPlugin();
+  const tui = v2TabsApi();
+  const dispose = await plugin.setup(tui.api);
+  activeDisposers.push(dispose);
+  await waitFor(() => tabReports().length > 0);
+  const params = tabReportParams(tabReports().at(-1));
+  expect(params.active_session_id).toBe("a");
+  expect(params.tabs).toEqual([
+    { session_id: "a", title: "Alpha", state: "working" },
+    { session_id: "b", title: "Beta", state: "idle" },
+  ]);
+  expect(params.instance_id).toBe(tui.subscriptionInstanceID());
+  expect(params.binding_id).toBe("test-binding");
+  expect(typeof params.seq).toBe("number");
+  expect(params.pane_id).toBe("test:p1");
+  dispose();
+});
+
+test("V2 blocks on pending permission and focuses only via ui.tabs.focus", async () => {
+  grantTabBinding = true;
+  const plugin = await loadPlugin();
+  const tui = v2TabsApi();
+  tui.permissions.set("b", [{ id: "perm-b" }]);
+  const dispose = await plugin.setup(tui.api);
+  activeDisposers.push(dispose);
+  await waitFor(() => tabReports().length > 0);
+  const blocked = tabReportParams(tabReports().at(-1));
+  expect(blocked.tabs).toEqual([
+    { session_id: "a", title: "Alpha", state: "working" },
+    { session_id: "b", title: "Beta", state: "blocked" },
+  ]);
+  // A request addressed to a stale binding is ignored entirely.
+  tui.pushSubscription({
+    event: "pane.agent_tab_focus_requested",
+    data: {
+      pane_id: "test:p1", instance_id: tui.subscriptionInstanceID(),
+      binding_id: "stale-binding", session_id: "b", request_id: "req-stale",
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  expect(tui.focusCalls).toEqual([]);
+  tui.pushSubscription({
+    event: "pane.agent_tab_focus_requested",
+    data: {
+      pane_id: "test:p1", instance_id: tui.subscriptionInstanceID(),
+      binding_id: "test-binding", session_id: "b", request_id: "req-1",
+    },
+  });
+  await waitFor(() => tabReports().some(
+    (report) => tabReportParams(report).result?.request_id === "req-1",
+  ));
+  expect(tui.focusCalls).toEqual(["b"]);
+  const confirmed = tabReports()
+    .map(tabReportParams)
+    .find((params) => params.result?.request_id === "req-1");
+  expect(confirmed?.result).toEqual({ request_id: "req-1", outcome: "focused" });
+  expect(confirmed?.active_session_id).toBe("b");
+  dispose();
+});
+
+test("V2 answers failed for a closed tab and never calls focus", async () => {
+  grantTabBinding = true;
+  const plugin = await loadPlugin();
+  const tui = v2TabsApi();
+  const dispose = await plugin.setup(tui.api);
+  activeDisposers.push(dispose);
+  await waitFor(() => tabReports().length > 0);
+  tui.pushSubscription({
+    event: "pane.agent_tab_focus_requested",
+    data: {
+      pane_id: "test:p1", instance_id: tui.subscriptionInstanceID(),
+      binding_id: "test-binding", session_id: "gone", request_id: "req-2",
+    },
+  });
+  await waitFor(() => tabReports().some(
+    (report) => tabReportParams(report).result?.request_id === "req-2",
+  ));
+  expect(tui.focusCalls).toEqual([]);
+  const failed = tabReports()
+    .map(tabReportParams)
+    .find((params) => params.result?.request_id === "req-2");
+  expect(failed?.result).toEqual({ request_id: "req-2", outcome: "failed" });
+  dispose();
+});
+
+test("V2 falls back to the selected root session when ui.tabs is unavailable", async () => {
+  grantTabBinding = true;
+  const plugin = await loadPlugin();
+  const tui = v2Api();
+  const dispose = await plugin.setup(tui.api);
+  activeDisposers.push(dispose);
+  await waitFor(() => tabReports().length > 0);
+  const params = tabReportParams(tabReports().at(-1));
+  expect(params.active_session_id).toBe("a");
+  expect(params.tabs).toEqual([{ session_id: "a", title: "", state: "idle" }]);
+  dispose();
+});
+
+test("V2 resends a fresh full snapshot after the subscription reconnects", async () => {
+  grantTabBinding = true;
+  const plugin = await loadPlugin();
+  const tui = v2TabsApi();
+  const dispose = await plugin.setup(tui.api);
+  activeDisposers.push(dispose);
+  await waitFor(() => tabReports().length > 0);
+  const firstSeq = tabReportParams(tabReports().at(-1)).seq as number;
+  const client = subscriptionClients.at(-1) as unknown as { emit: (event: string) => void };
+  client.emit("close");
+  await waitFor(() => subscriptionRequests.length >= 2 && tabReports().length > 0 &&
+    (tabReportParams(tabReports().at(-1)).seq as number) > firstSeq);
+  expect(tabReportParams(tabReports().at(-1)).tabs).toHaveLength(2);
   dispose();
 });

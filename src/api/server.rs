@@ -683,6 +683,8 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
         Method::PaneRead(_) => "pane.read",
         Method::PaneReportAgent(_) => "pane.report_agent",
         Method::PaneReportAgentSession(_) => "pane.report_agent_session",
+        Method::PaneReportAgentTabs(_) => "pane.report_agent_tabs",
+        Method::PaneRequestAgentTabFocus(_) => "pane.request_agent_tab_focus",
         Method::PaneReportMetadata(_) => "pane.report_metadata",
         Method::PaneClearAgentAuthority(_) => "pane.clear_agent_authority",
         Method::PaneReleaseAgent(_) => "pane.release_agent",
@@ -945,11 +947,15 @@ fn stream_subscriptions(
         subscriptions.push(active);
     }
 
+    let agent_tab_bindings = subscriptions
+        .iter()
+        .filter_map(ActiveSubscription::agent_tab_binding)
+        .collect();
     if let Err(err) = write_json_line(
         &mut stream,
         &SuccessResponse {
             id: request_id.clone(),
-            result: ResponseResult::SubscriptionStarted {},
+            result: ResponseResult::SubscriptionStarted { agent_tab_bindings },
         },
     ) {
         if is_connection_closed_error(&err) {

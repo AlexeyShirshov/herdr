@@ -80,6 +80,11 @@ pub enum Subscription {
     },
     #[serde(rename = "pane.scroll_changed")]
     PaneScrollChanged { pane_id: String },
+    #[serde(rename = "pane.agent_tab_focus_requested")]
+    PaneAgentTabFocusRequested {
+        pane_id: String,
+        instance_id: String,
+    },
     #[serde(rename = "layout.updated")]
     LayoutUpdated {},
 }
@@ -217,6 +222,7 @@ pub enum EventKind {
     PaneExited,
     PaneAgentDetected,
     PaneAgentStatusChanged,
+    PaneAgentTabFocusRequested,
     LayoutUpdated,
 }
 
@@ -248,6 +254,7 @@ impl EventKind {
             EventKind::PaneExited => "pane.exited",
             EventKind::PaneAgentDetected => "pane.agent_detected",
             EventKind::PaneAgentStatusChanged => "pane.agent_status_changed",
+            EventKind::PaneAgentTabFocusRequested => "pane.agent_tab_focus_requested",
             EventKind::LayoutUpdated => "layout.updated",
         }
     }
@@ -280,6 +287,7 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::PaneExited,
     EventKind::PaneAgentDetected,
     EventKind::PaneAgentStatusChanged,
+    EventKind::PaneAgentTabFocusRequested,
     EventKind::LayoutUpdated,
 ];
 
@@ -372,6 +380,8 @@ pub enum SubscriptionEventKind {
     PaneAgentStatusChanged,
     #[serde(rename = "pane.scroll_changed")]
     ScrollChanged,
+    #[serde(rename = "pane.agent_tab_focus_requested")]
+    PaneAgentTabFocusRequested,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -386,6 +396,7 @@ pub enum SubscriptionEventData {
     PaneOutputMatched(PaneOutputMatchedEvent),
     PaneAgentStatusChanged(PaneAgentStatusChangedEvent),
     ScrollChanged(PaneScrollChangedEvent),
+    PaneAgentTabFocusRequested(PaneAgentTabFocusRequestedEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -408,6 +419,16 @@ pub struct PaneAgentStatusChangedEvent {
     pub display_agent: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub state_labels: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneAgentTabFocusRequestedEvent {
+    pub pane_id: String,
+    pub workspace_id: String,
+    pub instance_id: String,
+    pub binding_id: String,
+    pub session_id: String,
+    pub request_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -549,6 +570,14 @@ pub enum EventData {
         display_agent: Option<String>,
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         state_labels: HashMap<String, String>,
+    },
+    PaneAgentTabFocusRequested {
+        pane_id: String,
+        workspace_id: String,
+        instance_id: String,
+        binding_id: String,
+        session_id: String,
+        request_id: String,
     },
     LayoutUpdated {
         layout: super::panes::PaneLayoutSnapshot,

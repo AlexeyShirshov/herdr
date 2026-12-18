@@ -60,6 +60,7 @@ impl ClientShellState {
             active_endpoint_id: &self.active_endpoint_id,
             collapsed_endpoints: &self.collapsed_endpoints,
             collapsed_groups: &self.collapsed_groups,
+            agent_tabs_collapsed: &self.agent_tabs_collapsed,
             remote_collapsed_groups: &self.remote_collapsed_groups,
             workspace_scroll: &mut self.workspace_scroll,
             agent_scroll: &mut self.agent_scroll,
@@ -75,6 +76,8 @@ impl ClientShellState {
                 .filter(|_| valid_navigation_target)
                 .or_else(|| pending_workspace_highlight.map(|pending| &pending.target)),
             reveal_navigation_workspace: &mut self.reveal_navigation_workspace,
+            hide_inactive_workspaces: self.hide_inactive_workspaces,
+            navigate_agent_target: self.navigate_agent_target.as_ref(),
             dragged_workspace_id: None,
             workspace_drop_indicator_row: None,
         };
@@ -216,6 +219,7 @@ impl ClientShellState {
                 active_endpoint_id: &self.active_endpoint_id,
                 collapsed_endpoints: &self.collapsed_endpoints,
                 collapsed_groups: &self.collapsed_groups,
+                agent_tabs_collapsed: &self.agent_tabs_collapsed,
                 remote_collapsed_groups: &self.remote_collapsed_groups,
                 workspace_scroll: &mut self.workspace_scroll,
                 agent_scroll: &mut self.agent_scroll,
@@ -231,6 +235,8 @@ impl ClientShellState {
                     .filter(|_| valid_navigation_target)
                     .or_else(|| pending_workspace_highlight.map(|pending| &pending.target)),
                 reveal_navigation_workspace: &mut self.reveal_navigation_workspace,
+                hide_inactive_workspaces: self.hide_inactive_workspaces,
+                navigate_agent_target: self.navigate_agent_target.as_ref(),
                 dragged_workspace_id,
                 workspace_drop_indicator_row,
             },

@@ -756,6 +756,10 @@ impl ClientShellState {
         use crate::input::{KeybindAction, KeybindDispatch, KeybindMatch};
 
         self.pending_workspace_highlight = None;
+        if self.navigate_agent_target.is_some() {
+            self.route_navigate_agent_key(key, outcome);
+            return;
+        }
         if key.code == KeyCode::Esc || self.config.keybinds.matches_prefix(key) {
             self.cancel_navigate(outcome);
             return;
@@ -935,7 +939,200 @@ impl ClientShellState {
     fn cancel_navigate(&mut self, outcome: &mut ClientShellInput) {
         self.mode = self.copy_or_terminal_mode();
         self.navigate_workspace_id = None;
+        self.navigate_agent_target = None;
         outcome.repaint = true;
+    }
+
+    /// Flattened visible agent rows for keyboard navigation: each parent
+    /// row followed by its tab children while expanded. The third field
+    /// is the parent row index in the agents list (for scroll reveal).
+    fn agent_navigation_rows(
+        &self,
+    ) -> Vec<(
+        super::state::AgentNavigationTarget,
+        Option<super::state::AgentTabChildTarget>,
+        usize,
+    )> {
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for (parent_index, row) in super::agent_sidebar::agent_rows(
+            snapshot,
+            &self.config,
+            None,
+            &self.agent_tabs_collapsed,
+            true,
+            None,
+        )
+        .into_iter()
+        .enumerate()
+        {
+            rows.push((
+                super::state::AgentNavigationTarget {
+                    pane_id: row.pane_id.clone(),
+                    session_id: None,
+                },
+                None,
+                parent_index,
+            ));
+            if row.tabs_expanded {
+                for child in &row.tab_children {
+                    rows.push((
+                        super::state::AgentNavigationTarget {
+                            pane_id: row.pane_id.clone(),
+                            session_id: Some(child.target.session_id.clone()),
+                        },
+                        Some(child.target.clone()),
+                        parent_index,
+                    ));
+                }
+            }
+        }
+        rows
+    }
+
+    pub(super) fn focused_agent_navigation_target(
+        &self,
+    ) -> Option<super::state::AgentNavigationTarget> {
+        let snapshot = self.snapshot.as_deref()?;
+        let rows = self.agent_navigation_rows();
+        let focused_pane = snapshot.focused_pane_id.as_deref();
+        rows.iter()
+            .find(|(target, child, _)| {
+                child.is_none() && Some(target.pane_id.as_str()) == focused_pane
+            })
+            .or_else(|| {
+                snapshot
+                    .agents
+                    .iter()
+                    .find(|agent| agent.focused)
+                    .and_then(|agent| {
+                        rows.iter().find(|(target, child, _)| {
+                            child.is_none() && target.pane_id == agent.pane_id
+                        })
+                    })
+            })
+            .or_else(|| rows.first())
+            .map(|(target, _, _)| target.clone())
+    }
+
+    fn move_navigate_agent(&mut self, delta: isize) {
+        let rows = self.agent_navigation_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let current = self
+            .navigate_agent_target
+            .as_ref()
+            .and_then(|selected| rows.iter().position(|(target, _, _)| target == selected));
+        let next = match current {
+            Some(current) => (current as isize + delta).rem_euclid(rows.len() as isize) as usize,
+            None if delta < 0 => rows.len() - 1,
+            None => 0,
+        };
+        let (target, _, parent_index) = &rows[next];
+        if !self
+            .hits
+            .agents
+            .iter()
+            .any(|(_, pane_id)| pane_id == &target.pane_id)
+        {
+            self.agent_scroll = (*parent_index).min(self.hits.agent_max_scroll);
+        }
+        self.navigate_agent_target = Some(target.clone());
+    }
+
+    fn set_navigate_agent_tabs_expanded(&mut self, expanded: bool, outcome: &mut ClientShellInput) {
+        let Some(target) = self.navigate_agent_target.clone() else {
+            return;
+        };
+        if target.session_id.is_some() {
+            return;
+        }
+        if expanded {
+            self.agent_tabs_collapsed.remove(&target.pane_id);
+        } else {
+            self.agent_tabs_collapsed.insert(target.pane_id);
+        }
+        outcome.repaint = true;
+    }
+
+    fn accept_navigate_agent(&mut self, outcome: &mut ClientShellInput) {
+        let Some(target) = self.navigate_agent_target.clone() else {
+            self.cancel_navigate(outcome);
+            return;
+        };
+        let child_target = self
+            .agent_navigation_rows()
+            .into_iter()
+            .find(|(candidate, _, _)| candidate == &target)
+            .and_then(|(_, child, _)| child);
+        self.navigate_agent_target = None;
+        self.navigate_workspace_id = None;
+        self.mode = self.copy_or_terminal_mode();
+        outcome.repaint = true;
+        if let Some(child_target) = child_target {
+            self.request_agent_tab_focus(child_target, outcome);
+        } else if self
+            .agent_navigation_rows()
+            .iter()
+            .any(|(candidate, _, _)| candidate.pane_id == target.pane_id)
+        {
+            self.push_endpoint_method(
+                crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                    pane_id: target.pane_id,
+                }),
+                outcome,
+            );
+        }
+    }
+
+    fn route_navigate_agent_key(
+        &mut self,
+        key: &crate::input::TerminalKey,
+        outcome: &mut ClientShellInput,
+    ) {
+        if key.code == KeyCode::Esc || self.config.keybinds.matches_prefix(key) {
+            self.cancel_navigate(outcome);
+            return;
+        }
+        if self
+            .config
+            .keybinds
+            .keybinds
+            .navigate
+            .workspace_up
+            .matches_direct_key(key)
+        {
+            self.move_navigate_agent(-1);
+            outcome.repaint = true;
+            return;
+        }
+        if self
+            .config
+            .keybinds
+            .keybinds
+            .navigate
+            .workspace_down
+            .matches_direct_key(key)
+        {
+            self.move_navigate_agent(1);
+            outcome.repaint = true;
+            return;
+        }
+        let (code, modifiers) = crate::config::normalize_key_combo((key.code, key.modifiers));
+        if code == KeyCode::Enter && modifiers.is_empty() {
+            self.accept_navigate_agent(outcome);
+            return;
+        }
+        if modifiers.is_empty() {
+            match code {
+                KeyCode::Left => self.set_navigate_agent_tabs_expanded(false, outcome),
+                KeyCode::Right => self.set_navigate_agent_tabs_expanded(true, outcome),
+                _ => {}
+            }
+        }
     }
 
     fn record_navigate_binding(
@@ -964,6 +1161,7 @@ impl ClientShellState {
                 self.mode = self.copy_or_terminal_mode();
             }
             self.navigate_workspace_id = None;
+            self.navigate_agent_target = None;
         }
         outcome.repaint = true;
     }

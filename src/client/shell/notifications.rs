@@ -306,6 +306,7 @@ mod tests {
             state_labels: Vec::new(),
             tokens: Vec::new(),
             focused: true,
+            agent_tabs: None,
         });
         state.set_snapshot(Box::new(snapshot));
 
@@ -352,6 +353,7 @@ mod tests {
             state_labels: Vec::new(),
             tokens: Vec::new(),
             focused: false,
+            agent_tabs: None,
         });
         state.set_snapshot(Box::new(snapshot.clone()));
         let now = std::time::Instant::now();

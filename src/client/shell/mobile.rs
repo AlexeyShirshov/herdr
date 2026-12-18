@@ -966,6 +966,7 @@ impl ClientShellState {
                 self.pending_workspace_highlight = None;
                 self.mode = ClientShellMode::Navigate;
                 self.navigate_workspace_id = self.focused_navigation_target();
+                self.navigate_agent_target = None;
                 outcome.repaint = true;
                 return true;
             }

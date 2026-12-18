@@ -290,6 +290,132 @@ fn duplicate_repo_parents_remain_visible_and_focusable_when_collapsed() {
 }
 
 #[test]
+fn spaces_hide_toggle_button_filters_to_active_workspace() {
+    let mut projected = snapshot();
+    for index in 2..=3 {
+        let mut workspace = projected.workspaces[0].clone();
+        workspace.workspace_id = format!("ws_{index}");
+        workspace.number = index;
+        workspace.label = format!("workspace-{index}");
+        workspace.focused = false;
+        projected.workspaces.push(workspace);
+    }
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    let frame = state.compose(106, 24).expect("three workspaces");
+    let rows_of = |frame: &FrameData| {
+        frame
+            .cells
+            .chunks(frame.width as usize)
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let toggle = state.hits.spaces_hide_toggle;
+    assert_eq!(toggle.width, 2, "nerd font glyph reserves two cells");
+    assert_eq!(toggle.height, 1);
+    // Two empty columns remain inside the workspace area to its right.
+    assert_eq!(toggle.right(), state.hits.workspace_body.right() - 2);
+    assert_eq!(
+        rows_of(&frame)[toggle.y as usize]
+            .chars()
+            .nth(toggle.x as usize),
+        Some('\u{f06e}'),
+        "eye glyph fully inside the spaces header"
+    );
+    assert_eq!(state.hits.workspaces.len(), 3);
+    assert!(!state.hide_inactive_workspaces);
+
+    // The geometry holds at several total widths.
+    for cols in [84_u16, 72] {
+        let frame = state.compose(cols, 24).expect("narrower frame");
+        let toggle = state.hits.spaces_hide_toggle;
+        assert_eq!(toggle.width, 2, "cols={cols}");
+        assert_eq!(
+            toggle.right(),
+            state.hits.workspace_body.right() - 2,
+            "cols={cols}"
+        );
+        assert_eq!(
+            rows_of(&frame)[toggle.y as usize]
+                .chars()
+                .nth(toggle.x as usize),
+            Some('\u{f06e}'),
+            "cols={cols}"
+        );
+    }
+    state.compose(106, 24).expect("three workspaces again");
+    let toggle = state.hits.spaces_hide_toggle;
+
+    // Clicks away from the glyph cells do not toggle: the old extreme
+    // last column, the empty margin right of the glyph, and the header
+    // text left of the button.
+    for column in [
+        state.hits.workspace_body.right() - 1,
+        toggle.right(),
+        toggle.x.saturating_sub(2),
+    ] {
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row: toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert!(!state.hide_inactive_workspaces, "column={column}");
+    }
+
+    // A click exactly on the button hides inactive workspaces.
+    let outcome =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle.x,
+            row: toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(outcome.repaint);
+    assert!(state.hide_inactive_workspaces);
+
+    let frame = state.compose(106, 24).expect("filtered workspaces");
+    assert_eq!(state.hits.workspaces.len(), 1);
+    assert_eq!(state.hits.workspaces[0].workspace_id, "ws_1");
+    let toggle = state.hits.spaces_hide_toggle;
+    assert_eq!(
+        rows_of(&frame)[toggle.y as usize]
+            .chars()
+            .nth(toggle.x as usize),
+        Some('\u{f070}'),
+        "eye-slash glyph while inactive spaces are hidden"
+    );
+
+    // When the active workspace changes, the filter follows it.
+    let mut updated = state.snapshot.as_deref().expect("snapshot").clone();
+    for workspace in &mut updated.workspaces {
+        workspace.focused = workspace.workspace_id == "ws_2";
+    }
+    updated.focused_workspace_id = Some("ws_2".into());
+    state.set_snapshot(Box::new(updated));
+    state.compose(106, 24).expect("refiltered workspaces");
+    assert_eq!(state.hits.workspaces.len(), 1);
+    assert_eq!(state.hits.workspaces[0].workspace_id, "ws_2");
+
+    // Toggling off shows every workspace again.
+    let toggle = state.hits.spaces_hide_toggle;
+    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: toggle.x,
+        row: toggle.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    assert!(!state.hide_inactive_workspaces);
+    state.compose(106, 24).expect("unfiltered workspaces");
+    assert_eq!(state.hits.workspaces.len(), 3);
+}
+
+#[test]
 fn workspace_click_waits_for_release_and_drag_reorders_by_stable_id() {
     let mut projected = snapshot();
     for index in 2..=3 {
@@ -582,6 +708,7 @@ fn pane_cycle_last_and_agent_actions_resolve_to_stable_pane_ids() {
             state_labels: Vec::new(),
             tokens: Vec::new(),
             focused: true,
+            agent_tabs: None,
         },
         ClientShellAgent {
             pane_id: "pane_2".into(),
@@ -598,6 +725,7 @@ fn pane_cycle_last_and_agent_actions_resolve_to_stable_pane_ids() {
             state_labels: Vec::new(),
             tokens: Vec::new(),
             focused: false,
+            agent_tabs: None,
         },
     ];
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
@@ -672,6 +800,7 @@ fn agent_sidebar_honors_priority_symbols_tokens_and_stable_hits() {
             state_labels: Vec::new(),
             tokens: vec![("summary".into(), "review complete".into())],
             focused: true,
+            agent_tabs: None,
         },
         ClientShellAgent {
             pane_id: "pane_2".into(),
@@ -688,6 +817,7 @@ fn agent_sidebar_honors_priority_symbols_tokens_and_stable_hits() {
             state_labels: vec![("blocked".into(), "needs input".into())],
             tokens: vec![("summary".into(), "waiting for Can".into())],
             focused: false,
+            agent_tabs: None,
         },
     ];
     let mut config = Config::default();
@@ -791,6 +921,499 @@ fn agent_sidebar_honors_priority_symbols_tokens_and_stable_hits() {
     assert_eq!(compact.cells[row_start].bg, compact.cells[row_start + 2].bg);
 }
 
+fn agent_tabs_fixture(
+    active: &str,
+    result: Option<crate::protocol::ClientShellAgentTabResult>,
+    tabs: Vec<crate::protocol::ClientShellAgentTab>,
+) -> crate::protocol::ClientShellAgentTabs {
+    crate::protocol::ClientShellAgentTabs {
+        instance_id: "inst-1".into(),
+        binding_id: "bind-1".into(),
+        seq: 7,
+        active_session_id: Some(active.into()),
+        tabs,
+        result,
+    }
+}
+
+fn two_tab_snapshot(revision: u64) -> ClientShellSnapshot {
+    use crate::protocol::{ClientShellAgentTab, ClientShellAgentTabState};
+    let mut snapshot = snapshot();
+    snapshot.revision = revision;
+    snapshot.agents = vec![ClientShellAgent {
+        pane_id: "pane_1".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: Some("opencode".into()),
+        display_agent: None,
+        agent: Some("opencode".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: AgentStatus::Idle,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: true,
+        agent_tabs: Some(agent_tabs_fixture(
+            "sess-b",
+            None,
+            vec![
+                ClientShellAgentTab {
+                    session_id: "sess-a".into(),
+                    title: "Alpha".into(),
+                    state: ClientShellAgentTabState::Working,
+                },
+                ClientShellAgentTab {
+                    session_id: "sess-b".into(),
+                    title: "Beta".into(),
+                    state: ClientShellAgentTabState::Idle,
+                },
+            ],
+        )),
+    }];
+    snapshot
+}
+
+#[test]
+fn expanded_parent_status_aggregates_all_agent_tabs() {
+    use crate::protocol::{ClientShellAgentTab, ClientShellAgentTabState};
+    fn parent_status(
+        states: Option<&[ClientShellAgentTabState]>,
+        panel_status: AgentStatus,
+        collapsed: bool,
+    ) -> AgentStatus {
+        let mut snapshot = snapshot();
+        let tabs = states.map(|states| {
+            agent_tabs_fixture(
+                "sess-0",
+                None,
+                states
+                    .iter()
+                    .enumerate()
+                    .map(|(index, state)| ClientShellAgentTab {
+                        session_id: format!("sess-{index}"),
+                        title: format!("Tab {index}"),
+                        state: *state,
+                    })
+                    .collect(),
+            )
+        });
+        snapshot.agents = vec![ClientShellAgent {
+            pane_id: "pane_1".into(),
+            workspace_id: "ws_1".into(),
+            tab_id: "tab_1".into(),
+            name: Some("opencode".into()),
+            display_agent: None,
+            agent: Some("opencode".into()),
+            title: None,
+            terminal_title: None,
+            terminal_title_stripped: None,
+            agent_status: panel_status,
+            state_change_seq: 1,
+            state_labels: Vec::new(),
+            tokens: Vec::new(),
+            focused: true,
+            agent_tabs: tabs,
+        }];
+        let config = ClientShellConfig::from_config(&Config::default());
+        let collapsed_groups = if collapsed {
+            std::collections::HashSet::from(["pane_1".to_owned()])
+        } else {
+            std::collections::HashSet::new()
+        };
+        crate::client::shell::agent_sidebar::agent_row(
+            &snapshot,
+            "pane_1",
+            &config,
+            None,
+            &collapsed_groups,
+            true,
+            None,
+        )
+        .expect("agent row")
+        .status
+    }
+    use ClientShellAgentTabState::*;
+    // Expanded parent: a background blocked tab raises the idle parent.
+    assert_eq!(
+        parent_status(Some(&[Idle, Blocked]), AgentStatus::Idle, false),
+        AgentStatus::Blocked
+    );
+    assert_eq!(
+        parent_status(Some(&[Idle, Working]), AgentStatus::Idle, false),
+        AgentStatus::Working
+    );
+    // Collapsed parent keeps the same priority aggregate.
+    assert_eq!(
+        parent_status(Some(&[Blocked, Working]), AgentStatus::Idle, true),
+        AgentStatus::Blocked
+    );
+    assert_eq!(
+        parent_status(Some(&[Idle, Idle]), AgentStatus::Working, false),
+        AgentStatus::Idle
+    );
+    // Unknown-only (done arrives as unknown) falls back to the panel.
+    assert_eq!(
+        parent_status(Some(&[Unknown, Unknown]), AgentStatus::Working, false),
+        AgentStatus::Working
+    );
+    // Without a tabs snapshot the panel status is used unchanged.
+    assert_eq!(
+        parent_status(None, AgentStatus::Working, false),
+        AgentStatus::Working
+    );
+    assert_eq!(
+        parent_status(None, AgentStatus::Idle, true),
+        AgentStatus::Idle
+    );
+}
+
+#[test]
+fn agent_navigation_moves_across_parents_and_children() {
+    let mut projected = two_tab_snapshot(1);
+    let mut second = projected.agents[0].clone();
+    second.pane_id = "pane_2".into();
+    second.focused = false;
+    second.agent_tabs = None;
+    projected.agents.push(second);
+    let mut config = Config::default();
+    config.keys.agent_navigation = crate::config::BindingConfig::one("prefix+a");
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    state.compose(106, 30).expect("agents frame");
+
+    let send_key = |state: &mut ClientShellState, code: KeyCode| {
+        state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
+            code,
+            KeyModifiers::empty(),
+        ))])
+    };
+    let target = |state: &ClientShellState| {
+        state
+            .navigate_agent_target
+            .as_ref()
+            .map(|target| (target.pane_id.clone(), target.session_id.clone()))
+    };
+
+    // Enter agent navigation through the prefix binding.
+    state.mode = ClientShellMode::Prefix;
+    send_key(&mut state, KeyCode::Char('a'));
+    assert_eq!(state.mode, ClientShellMode::Navigate);
+    assert_eq!(target(&state), Some(("pane_1".into(), None)));
+
+    // Down walks parent -> tab children -> next parent, wrapping around.
+    send_key(&mut state, KeyCode::Down);
+    assert_eq!(
+        target(&state),
+        Some(("pane_1".into(), Some("sess-a".into())))
+    );
+    // The selected child is flagged for rendering.
+    let rows = crate::client::shell::agent_sidebar::agent_rows(
+        state.snapshot.as_deref().expect("snapshot"),
+        &state.config,
+        None,
+        &state.agent_tabs_collapsed,
+        true,
+        state.navigate_agent_target.as_ref(),
+    );
+    assert!(rows[0]
+        .tab_children
+        .iter()
+        .any(|child| child.navigate_selected && child.target.session_id == "sess-a"));
+    send_key(&mut state, KeyCode::Down);
+    assert_eq!(
+        target(&state),
+        Some(("pane_1".into(), Some("sess-b".into())))
+    );
+    send_key(&mut state, KeyCode::Down);
+    assert_eq!(target(&state), Some(("pane_2".into(), None)));
+    send_key(&mut state, KeyCode::Down);
+    assert_eq!(
+        target(&state),
+        Some(("pane_1".into(), None)),
+        "wraps to first row"
+    );
+    send_key(&mut state, KeyCode::Up);
+    assert_eq!(target(&state), Some(("pane_2".into(), None)), "wraps back");
+
+    // Left collapses the focused parent's children; Right expands them.
+    send_key(&mut state, KeyCode::Down);
+    send_key(&mut state, KeyCode::Left);
+    assert!(state.agent_tabs_collapsed.contains("pane_1"));
+    send_key(&mut state, KeyCode::Down);
+    assert_eq!(
+        target(&state),
+        Some(("pane_2".into(), None)),
+        "children skipped"
+    );
+    send_key(&mut state, KeyCode::Up);
+    send_key(&mut state, KeyCode::Right);
+    assert!(!state.agent_tabs_collapsed.contains("pane_1"));
+    send_key(&mut state, KeyCode::Down);
+    assert_eq!(
+        target(&state),
+        Some(("pane_1".into(), Some("sess-a".into())))
+    );
+
+    // Enter on a child requests focus of that exact tab and exits.
+    let outcome = send_key(&mut state, KeyCode::Enter);
+    assert_eq!(state.mode, ClientShellMode::Terminal);
+    assert_eq!(target(&state), None);
+    assert!(
+        outcome.actions.iter().any(|action| matches!(
+            action,
+            ClientShellAction::Endpoint { request, .. }
+                if matches!(
+                    &request.method,
+                    crate::api::schema::Method::PaneRequestAgentTabFocus(params)
+                        if params.session_id == "sess-a"
+                )
+        )),
+        "child enter must request its session: {:?}",
+        outcome.actions
+    );
+
+    // Enter on a parent focuses its pane.
+    state.mode = ClientShellMode::Prefix;
+    send_key(&mut state, KeyCode::Char('a'));
+    send_key(&mut state, KeyCode::Down);
+    send_key(&mut state, KeyCode::Down);
+    send_key(&mut state, KeyCode::Down);
+    assert_eq!(target(&state), Some(("pane_2".into(), None)));
+    let outcome = send_key(&mut state, KeyCode::Enter);
+    assert_eq!(state.mode, ClientShellMode::Terminal);
+    assert!(
+        outcome.actions.iter().any(|action| matches!(
+            action,
+            ClientShellAction::Endpoint { request, .. }
+                if matches!(
+                    &request.method,
+                    crate::api::schema::Method::PaneFocus(target)
+                        if target.pane_id == "pane_2"
+                )
+        )),
+        "parent enter must focus the pane: {:?}",
+        outcome.actions
+    );
+
+    // Esc cancels without any focus action.
+    state.mode = ClientShellMode::Prefix;
+    send_key(&mut state, KeyCode::Char('a'));
+    assert_eq!(state.mode, ClientShellMode::Navigate);
+    let outcome = send_key(&mut state, KeyCode::Esc);
+    assert_eq!(state.mode, ClientShellMode::Terminal);
+    assert_eq!(target(&state), None);
+    assert!(outcome.actions.is_empty());
+}
+
+fn surface_at(revision: u64) -> PaneSurfaceFrame {
+    let mut frame = surface();
+    frame.projection_revision = revision;
+    frame
+}
+
+fn frame_text(frame: &FrameData) -> String {
+    frame
+        .cells
+        .chunks(frame.width as usize)
+        .map(|row| {
+            row.iter()
+                .map(|cell| cell.symbol.as_str())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn mouse_down(column: u16, row: u16) -> RawInputEvent {
+    RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::empty(),
+    })
+}
+
+#[test]
+fn agent_tab_children_render_hit_test_and_confirm_focus_once() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(two_tab_snapshot(1)));
+    state.set_pane_surface(surface_at(1));
+    let frame = state.compose(106, 30).expect("agent tabs frame");
+    let text = frame_text(&frame);
+    assert!(text.contains("▾"), "frame: {text}");
+    assert!(text.contains("Alpha"), "frame: {text}");
+    assert!(text.contains("Beta"), "frame: {text}");
+    assert!(text.contains("›"), "frame: {text}");
+    assert_eq!(state.hits.agent_tab_toggles.len(), 1);
+    assert_eq!(state.hits.agent_tab_children.len(), 2);
+    let child_a = state.hits.agent_tab_children[0].clone();
+    assert_eq!(child_a.1.session_id, "sess-a");
+    assert_eq!(child_a.1.instance_id, "inst-1");
+    assert_eq!(child_a.1.binding_id, "bind-1");
+    assert_eq!(state.hits.agent_tab_children[1].1.session_id, "sess-b");
+    assert_ne!(child_a.0.y, state.hits.agent_tab_children[1].0.y);
+
+    let click = state.handle_raw_events(vec![mouse_down(child_a.0.x + 3, child_a.0.y)]);
+    let [ClientShellAction::Endpoint { request, .. }] = &click.actions[..] else {
+        panic!("child click should request tab focus through the endpoint API");
+    };
+    let crate::api::schema::Method::PaneRequestAgentTabFocus(params) = &request.method else {
+        panic!(
+            "child click must not focus the pane directly: {:?}",
+            request.method
+        );
+    };
+    assert_eq!(params.pane_id, "pane_1");
+    assert_eq!(params.instance_id, "inst-1");
+    assert_eq!(params.binding_id, "bind-1");
+    assert_eq!(params.session_id, "sess-a");
+    let request_id = params.request_id.clone();
+    assert!(state.agent_tab_focus_pending.is_some());
+
+    // Confirmed snapshot: the tick drains exactly one pane focus.
+    let mut confirmed = two_tab_snapshot(2);
+    confirmed.agents[0].agent_tabs = Some(agent_tabs_fixture(
+        "sess-a",
+        Some(crate::protocol::ClientShellAgentTabResult {
+            request_id: request_id.clone(),
+            outcome: crate::protocol::ClientShellAgentTabOutcome::Focused,
+        }),
+        confirmed.agents[0]
+            .agent_tabs
+            .as_ref()
+            .expect("tabs fixture")
+            .tabs
+            .clone(),
+    ));
+    state.set_snapshot(Box::new(confirmed));
+    state.set_pane_surface(surface_at(2));
+    let mut outcome = ClientShellInput::default();
+    assert!(state.tick_agent_tab_focus(std::time::Instant::now(), &mut outcome));
+    assert!(matches!(
+        &outcome.actions[..],
+        [ClientShellAction::Endpoint { request, .. }]
+            if matches!(&request.method, crate::api::schema::Method::PaneFocus(target)
+                if target.pane_id == "pane_1")
+    ));
+    assert!(state.agent_tab_focus_pending.is_none());
+
+    // A late duplicate confirmation must not focus again.
+    let mut outcome = ClientShellInput::default();
+    state.tick_agent_tab_focus(std::time::Instant::now(), &mut outcome);
+    assert!(outcome.actions.is_empty());
+}
+
+#[test]
+fn agent_tab_toggle_persists_manual_collapse_through_one_tab() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(two_tab_snapshot(1)));
+    state.set_pane_surface(surface_at(1));
+    state.compose(106, 30).expect("expanded frame");
+    assert_eq!(state.hits.agent_tab_children.len(), 2);
+
+    // Arrow click only toggles; it emits no endpoint action.
+    let toggle = state.hits.agent_tab_toggles[0].0;
+    let click = state.handle_raw_events(vec![mouse_down(toggle.x, toggle.y)]);
+    assert!(click.actions.is_empty());
+    assert!(state.agent_tabs_collapsed.contains("pane_1"));
+    let frame = state.compose(106, 30).expect("collapsed frame");
+    let text = frame_text(&frame);
+    assert!(text.contains("▸"), "frame: {text}");
+    assert!(!text.contains("Alpha"), "frame: {text}");
+    assert!(state.hits.agent_tab_children.is_empty());
+
+    // 2 -> 1: stock row, no toggle or children.
+    let mut one = two_tab_snapshot(2);
+    one.agents[0]
+        .agent_tabs
+        .as_mut()
+        .expect("tabs fixture")
+        .tabs
+        .retain(|tab| tab.session_id == "sess-a");
+    state.set_snapshot(Box::new(one));
+    state.set_pane_surface(surface_at(2));
+    state.compose(106, 30).expect("one-tab frame");
+    assert!(state.hits.agent_tab_toggles.is_empty());
+    assert!(state.hits.agent_tab_children.is_empty());
+
+    // 1 -> 2: manual collapse from before is still applied.
+    state.set_snapshot(Box::new(two_tab_snapshot(3)));
+    state.set_pane_surface(surface_at(3));
+    let frame = state.compose(106, 30).expect("two-tab frame");
+    let text = frame_text(&frame);
+    assert!(!text.contains("Alpha"), "frame: {text}");
+    assert!(state.hits.agent_tab_children.is_empty());
+
+    // Toggling again expands without moving focus.
+    let toggle = state.hits.agent_tab_toggles[0].0;
+    let focused_before = state
+        .snapshot
+        .as_deref()
+        .and_then(|s| s.focused_pane_id.clone());
+    let click = state.handle_raw_events(vec![mouse_down(toggle.x, toggle.y)]);
+    assert!(click.actions.is_empty());
+    assert_eq!(
+        state
+            .snapshot
+            .as_deref()
+            .and_then(|s| s.focused_pane_id.clone()),
+        focused_before
+    );
+    state.compose(106, 30).expect("re-expanded frame");
+    assert_eq!(state.hits.agent_tab_children.len(), 2);
+}
+
+#[test]
+fn agent_tab_focus_times_out_and_late_result_does_not_focus() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(two_tab_snapshot(1)));
+    state.set_pane_surface(surface_at(1));
+    state.compose(106, 30).expect("agent tabs frame");
+    let child_a = state.hits.agent_tab_children[0].clone();
+    let click = state.handle_raw_events(vec![mouse_down(child_a.0.x + 3, child_a.0.y)]);
+    let request_id = match &click.actions[..] {
+        [ClientShellAction::Endpoint { request, .. }] => match &request.method {
+            crate::api::schema::Method::PaneRequestAgentTabFocus(params) => {
+                params.request_id.clone()
+            }
+            other => panic!("unexpected method: {other:?}"),
+        },
+        _ => panic!("child click should produce one endpoint action"),
+    };
+    assert!(state.agent_tab_focus_pending.is_some());
+
+    let mut outcome = ClientShellInput::default();
+    let after_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    assert!(state.tick_agent_tab_focus(after_deadline, &mut outcome));
+    assert!(state.agent_tab_focus_pending.is_none());
+    assert!(state.endpoint_error.is_some());
+    assert!(outcome.actions.is_empty());
+
+    // The confirmation arriving after the deadline has no right to focus.
+    let mut late = two_tab_snapshot(2);
+    late.agents[0].agent_tabs = Some(agent_tabs_fixture(
+        "sess-a",
+        Some(crate::protocol::ClientShellAgentTabResult {
+            request_id,
+            outcome: crate::protocol::ClientShellAgentTabOutcome::Focused,
+        }),
+        late.agents[0]
+            .agent_tabs
+            .as_ref()
+            .expect("tabs fixture")
+            .tabs
+            .clone(),
+    ));
+    state.set_snapshot(Box::new(late));
+    state.set_pane_surface(surface_at(2));
+    let mut outcome = ClientShellInput::default();
+    state.tick_agent_tab_focus(std::time::Instant::now(), &mut outcome);
+    assert!(outcome.actions.is_empty());
+}
+
 #[test]
 fn muted_agent_sidebar_rows_do_not_stack_terminal_faint() {
     let mut projected = snapshot();
@@ -811,6 +1434,7 @@ fn muted_agent_sidebar_rows_do_not_stack_terminal_faint() {
         state_labels: Vec::new(),
         tokens: Vec::new(),
         focused: true,
+        agent_tabs: None,
     }];
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     state.set_snapshot(Box::new(projected));
@@ -878,6 +1502,7 @@ fn active_agent_view_controls_sidebar_order_and_focus_indices() {
             state_labels: Vec::new(),
             tokens: Vec::new(),
             focused: true,
+            agent_tabs: None,
         },
         ClientShellAgent {
             pane_id: "pane_2".into(),
@@ -894,6 +1519,7 @@ fn active_agent_view_controls_sidebar_order_and_focus_indices() {
             state_labels: Vec::new(),
             tokens: Vec::new(),
             focused: false,
+            agent_tabs: None,
         },
         ClientShellAgent {
             pane_id: "pane_3".into(),
@@ -910,6 +1536,7 @@ fn active_agent_view_controls_sidebar_order_and_focus_indices() {
             state_labels: Vec::new(),
             tokens: Vec::new(),
             focused: false,
+            agent_tabs: None,
         },
     ];
     projected.agent_view_label = Some("review".into());
@@ -984,6 +1611,7 @@ fn agent_sort_toggle_is_client_local_and_persists_per_endpoint() {
         state_labels: Vec::new(),
         tokens: Vec::new(),
         focused: true,
+        agent_tabs: None,
     });
     let config =
         ClientShellConfig::from_config(&Config::default()).with_preferences_path(path.clone());
@@ -1549,6 +2177,7 @@ fn semantic_notifications_use_client_policy_and_stable_navigation_targets() {
         state_labels: Vec::new(),
         tokens: Vec::new(),
         focused: false,
+        agent_tabs: None,
     });
     state.set_snapshot(Box::new(projected));
     state.set_pane_surface(surface());

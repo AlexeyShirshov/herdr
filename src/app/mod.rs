@@ -567,6 +567,7 @@ impl App {
                 &mut plugin_installation_leases,
             ),
             plugin_panes: std::collections::HashMap::new(),
+            agent_tabs: std::collections::HashMap::new(),
             popup_pane: None,
             plugin_command_logs: Vec::new(),
             next_plugin_command_log_id: 1,

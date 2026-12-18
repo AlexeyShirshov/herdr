@@ -147,6 +147,10 @@ pub(crate) fn keybind_help_groups(
                     indexed_label(&keybinds.switch_workspace),
                     "switch workspace 1-9",
                 ),
+                entry(
+                    binding_label(&keybinds.agent_navigation),
+                    "agent navigation",
+                ),
                 entry(binding_label(&keybinds.previous_agent), "previous agent"),
                 entry(binding_label(&keybinds.next_agent), "next agent"),
                 entry(indexed_label(&keybinds.focus_agent), "focus agent 1-9"),

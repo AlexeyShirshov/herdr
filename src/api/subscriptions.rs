@@ -2,9 +2,10 @@ use regex::Regex;
 
 use crate::api::event_hub::EventHistoryError;
 use crate::api::schema::{
-    ErrorBody, ErrorResponse, EventKind, Method, PaneAgentStatusChangedEvent,
-    PaneOutputMatchedEvent, PaneScrollChangedEvent, PaneScrollInfo, Request, Subscription,
-    SubscriptionEventData, SubscriptionEventEnvelope, SubscriptionEventKind,
+    AgentTabBindingInfo, ErrorBody, ErrorResponse, EventData, EventKind, Method,
+    PaneAgentStatusChangedEvent, PaneAgentTabFocusRequestedEvent, PaneOutputMatchedEvent,
+    PaneScrollChangedEvent, PaneScrollInfo, Request, Subscription, SubscriptionEventData,
+    SubscriptionEventEnvelope, SubscriptionEventKind,
 };
 use crate::api::server::{dispatch_to_app_with_timeout, APP_RESPONSE_TIMEOUT};
 use crate::api::{ApiRequestSender, EventHub};
@@ -63,6 +64,21 @@ pub(super) struct ActiveScrollChangedSubscription {
     request_prefix: String,
 }
 
+pub(super) struct ActiveAgentTabFocusSubscription {
+    pane_id: String,
+    instance_id: String,
+    binding_id: String,
+    event_hub: EventHub,
+    last_sequence: u64,
+}
+
+impl Drop for ActiveAgentTabFocusSubscription {
+    fn drop(&mut self) {
+        self.event_hub
+            .unbind_agent_tabs(&self.pane_id, &self.binding_id);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PanePresentationSnapshot {
     title: Option<String>,
@@ -102,6 +118,7 @@ pub(super) enum ActiveSubscription {
     OutputMatched(ActiveOutputMatchedSubscription),
     AgentStatusChanged(Box<ActiveAgentStatusChangedSubscription>),
     ScrollChanged(ActiveScrollChangedSubscription),
+    AgentTabFocusRequested(Box<ActiveAgentTabFocusSubscription>),
 }
 
 impl ActiveSubscription {
@@ -244,6 +261,22 @@ impl ActiveSubscription {
                     request_prefix: format!("{request_id}:sub:{index}"),
                 }))
             }
+            Subscription::PaneAgentTabFocusRequested {
+                pane_id,
+                instance_id,
+            } => {
+                let probe = pane_get(format!("{request_id}:sub:{index}:probe"), &pane_id, api_tx)?;
+                let binding_id = event_hub.bind_agent_tabs(&probe.pane_id, &instance_id);
+                Ok(Self::AgentTabFocusRequested(Box::new(
+                    ActiveAgentTabFocusSubscription {
+                        pane_id: probe.pane_id,
+                        instance_id,
+                        binding_id,
+                        event_hub: event_hub.clone(),
+                        last_sequence: event_start_sequence,
+                    },
+                )))
+            }
         }
     }
 
@@ -263,6 +296,20 @@ impl ActiveSubscription {
             Self::ScrollChanged(subscription) => {
                 serde_json::to_value(subscription.poll(api_tx)?).ok()
             }
+            Self::AgentTabFocusRequested(subscription) => {
+                serde_json::to_value(subscription.poll()).ok()
+            }
+        }
+    }
+
+    pub(super) fn agent_tab_binding(&self) -> Option<AgentTabBindingInfo> {
+        match self {
+            Self::AgentTabFocusRequested(subscription) => Some(AgentTabBindingInfo {
+                pane_id: subscription.pane_id.clone(),
+                instance_id: subscription.instance_id.clone(),
+                binding_id: subscription.binding_id.clone(),
+            }),
+            _ => None,
         }
     }
 
@@ -313,6 +360,13 @@ impl ActiveSubscription {
                     }
                 }
                 Ok(matching)
+            }
+            Self::AgentTabFocusRequested(subscription) => {
+                let events = subscription.drain(event_hub)?;
+                Ok(events
+                    .into_iter()
+                    .map(|event| serde_json::to_value(event).map_err(event_encoding_error))
+                    .collect::<Result<Vec<_>, _>>()?)
             }
             // These subscriptions sample current state, not retained event history.
             // Keep their existing cadence even when a lifecycle batch was nonempty.
@@ -567,6 +621,70 @@ impl ActiveScrollChangedSubscription {
                 workspace_id: pane.workspace_id,
                 scroll,
             }),
+        })
+    }
+}
+
+impl ActiveAgentTabFocusSubscription {
+    fn poll(&mut self) -> Option<SubscriptionEventEnvelope> {
+        for (sequence, event) in self.event_hub.events_after(self.last_sequence) {
+            self.last_sequence = sequence;
+            if let Some(matched) = self.event_from_history(event) {
+                return Some(matched);
+            }
+        }
+        None
+    }
+
+    fn drain(&mut self, event_hub: &EventHub) -> Result<Vec<SubscriptionEventEnvelope>, ErrorBody> {
+        let events = subscription_events_after(event_hub, self.last_sequence)?;
+        let mut matching = Vec::new();
+        for (sequence, event) in events {
+            self.last_sequence = sequence;
+            if let Some(matched) = self.event_from_history(event) {
+                matching.push(matched);
+            }
+        }
+        Ok(matching)
+    }
+
+    fn event_from_history(
+        &self,
+        event: crate::api::schema::EventEnvelope,
+    ) -> Option<SubscriptionEventEnvelope> {
+        if event.event != EventKind::PaneAgentTabFocusRequested {
+            return None;
+        }
+        let EventData::PaneAgentTabFocusRequested {
+            pane_id,
+            workspace_id,
+            instance_id,
+            binding_id,
+            session_id,
+            request_id,
+        } = event.data
+        else {
+            return None;
+        };
+        // Addressed delivery: only this pane/instance/binding receives it.
+        if pane_id != self.pane_id
+            || instance_id != self.instance_id
+            || binding_id != self.binding_id
+        {
+            return None;
+        }
+        Some(SubscriptionEventEnvelope {
+            event: SubscriptionEventKind::PaneAgentTabFocusRequested,
+            data: SubscriptionEventData::PaneAgentTabFocusRequested(
+                PaneAgentTabFocusRequestedEvent {
+                    pane_id,
+                    workspace_id,
+                    instance_id,
+                    binding_id,
+                    session_id,
+                    request_id,
+                },
+            ),
         })
     }
 }
@@ -857,6 +975,54 @@ mod tests {
             assert_eq!(subscription.last_sequence, event_hub.current_sequence());
             assert!(subscription.initial_event.is_none());
         }
+    }
+
+    #[test]
+    fn agent_tab_focus_subscription_is_addressed_and_unbinds_on_drop() {
+        use crate::api::schema::{EventData, EventEnvelope, EventKind, SubscriptionEventData};
+        let hub = EventHub::default();
+        let binding = hub.bind_agent_tabs("pane_1", "inst-1");
+        let mut subscription = ActiveAgentTabFocusSubscription {
+            pane_id: "pane_1".into(),
+            instance_id: "inst-1".into(),
+            binding_id: binding.clone(),
+            event_hub: hub.clone(),
+            last_sequence: hub.current_sequence(),
+        };
+        let focus_event = |pane: &str, session: &str, request: &str| EventEnvelope {
+            event: EventKind::PaneAgentTabFocusRequested,
+            data: EventData::PaneAgentTabFocusRequested {
+                pane_id: pane.into(),
+                workspace_id: "workspace_1".into(),
+                instance_id: "inst-1".into(),
+                binding_id: binding.clone(),
+                session_id: session.into(),
+                request_id: request.into(),
+            },
+        };
+        // Addressed to another pane: skipped. Addressed here: delivered.
+        hub.push(focus_event("pane_other", "sess-x", "req-other"));
+        hub.push(focus_event("pane_1", "sess-a", "req-1"));
+        let delivered = subscription.poll().expect("addressed focus event");
+        assert_eq!(
+            delivered.event,
+            SubscriptionEventKind::PaneAgentTabFocusRequested
+        );
+        let SubscriptionEventData::PaneAgentTabFocusRequested(data) = delivered.data else {
+            panic!("expected tab focus data");
+        };
+        assert_eq!(data.session_id, "sess-a");
+        assert_eq!(data.request_id, "req-1");
+        assert!(subscription.poll().is_none());
+
+        // A replacement binding supersedes this subscription; dropping the
+        // stale subscription must not erase the replacement.
+        let replacement = hub.bind_agent_tabs("pane_1", "inst-1");
+        drop(subscription);
+        assert!(hub.agent_tabs_binding_is_current("pane_1", "inst-1", &replacement));
+        assert!(!hub.agent_tabs_binding_is_current("pane_1", "inst-1", &binding));
+        hub.unbind_agent_tabs("pane_1", &replacement);
+        assert_eq!(hub.current_agent_tabs_binding("pane_1"), None);
     }
 
     #[test]

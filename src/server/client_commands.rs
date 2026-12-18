@@ -29,6 +29,7 @@ const CLIENT_SHELL_METHODS: &[&str] = &[
     "pane.link.activate",
     "pane.link.resolve",
     "pane.rename",
+    "pane.request_agent_tab_focus",
     "pane.resize",
     "pane.scroll",
     "pane.selection.read",
@@ -297,6 +298,10 @@ mod tests {
             actual.remove("pane.link.resolve").as_deref(),
             Some("f5e4a3e01453ae7b188f127ce951c12c20e0bebcc17cc364eeb6d1a01fd5bf81")
         );
+        assert_eq!(
+            actual.remove("pane.request_agent_tab_focus").as_deref(),
+            Some("82a9af941e40c5f8a263a0a9a1f5f4b39f246617f8dbff49b531476b68940212")
+        );
 
         assert_eq!(
             actual, expected,
@@ -373,6 +378,15 @@ mod tests {
                 offset_from_bottom: None,
             },
         )));
+        assert!(supports_client_shell_method(
+            &Method::PaneRequestAgentTabFocus(crate::api::schema::PaneRequestAgentTabFocusParams {
+                pane_id: "w1:p1".into(),
+                instance_id: "oc-1".into(),
+                binding_id: "b1".into(),
+                session_id: "ses_1".into(),
+                request_id: "r1".into(),
+            },),
+        ));
         assert!(!supports_client_shell_method(&Method::Ping(
             crate::api::schema::PingParams::default(),
         )));

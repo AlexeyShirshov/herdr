@@ -15,6 +15,20 @@ pub(super) struct AgentRow {
     pub(super) status: crate::api::schema::AgentStatus,
     pub(super) focused: bool,
     pub(super) rows: Vec<Vec<crate::ui::ResolvedToken>>,
+    pub(super) has_agent_tabs: bool,
+    pub(super) tabs_expanded: bool,
+    pub(super) navigate_selected: bool,
+    pub(super) tab_children: Vec<AgentTabChildRow>,
+}
+
+pub(super) struct AgentTabChildRow {
+    pub(super) target: AgentTabChildTarget,
+    pub(super) branch: &'static str,
+    pub(super) glyph: char,
+    pub(super) state: crate::protocol::ClientShellAgentTabState,
+    pub(super) active: bool,
+    pub(super) navigate_selected: bool,
+    pub(super) title: String,
 }
 
 pub(super) fn ordered_agent_pane_ids(
@@ -55,6 +69,8 @@ pub(super) fn render_agent_panel(
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
     agent_scroll: &mut usize,
+    agent_tabs_collapsed: &std::collections::HashSet<String>,
+    navigate_agent_target: Option<&super::state::AgentNavigationTarget>,
     hits: &mut ShellHitMap,
 ) {
     if !render_agent_panel_header(
@@ -67,7 +83,14 @@ pub(super) fn render_agent_panel(
         return;
     }
 
-    let rows = agent_rows(snapshot, config, None);
+    let rows = agent_rows(
+        snapshot,
+        config,
+        None,
+        agent_tabs_collapsed,
+        true,
+        navigate_agent_target,
+    );
     render_agent_list(
         buffer,
         area,
@@ -79,9 +102,26 @@ pub(super) fn render_agent_panel(
         config,
         agent_scroll,
         hits,
-        |row| row.rows.len(),
+        |row| row.rows.len() + row.tab_children.len(),
         |buffer, rect, row, hits| {
-            hits.agents.push((rect, row.pane_id.clone()));
+            let parent_height = (row.rows.len().max(1) as u16).min(rect.height);
+            hits.agents.push((
+                Rect::new(rect.x, rect.y, rect.width, parent_height),
+                row.pane_id.clone(),
+            ));
+            if row.has_agent_tabs && rect.height > 0 {
+                hits.agent_tab_toggles
+                    .push((Rect::new(rect.x, rect.y, 2, 1), row.pane_id.clone()));
+            }
+            for (index, child) in row.tab_children.iter().enumerate() {
+                let line = parent_height as usize + index;
+                if line < rect.height as usize {
+                    hits.agent_tab_children.push((
+                        Rect::new(rect.x, rect.y + line as u16, rect.width, 1),
+                        child.target.clone(),
+                    ));
+                }
+            }
             render_agent_row(buffer, rect, row, config);
         },
     );
@@ -238,10 +278,23 @@ pub(super) fn agent_rows(
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
     machine: Option<&str>,
+    agent_tabs_collapsed: &std::collections::HashSet<String>,
+    include_agent_tabs: bool,
+    navigate_agent_target: Option<&super::state::AgentNavigationTarget>,
 ) -> Vec<AgentRow> {
     ordered_agent_pane_ids(snapshot, config.agent_panel_sort)
         .into_iter()
-        .filter_map(|pane_id| agent_row(snapshot, &pane_id, config, machine))
+        .filter_map(|pane_id| {
+            agent_row(
+                snapshot,
+                &pane_id,
+                config,
+                machine,
+                agent_tabs_collapsed,
+                include_agent_tabs,
+                navigate_agent_target,
+            )
+        })
         .collect()
 }
 
@@ -250,6 +303,9 @@ pub(super) fn agent_row(
     pane_id: &str,
     config: &ClientShellConfig,
     machine: Option<&str>,
+    agent_tabs_collapsed: &std::collections::HashSet<String>,
+    include_agent_tabs: bool,
+    navigate_agent_target: Option<&super::state::AgentNavigationTarget>,
 ) -> Option<AgentRow> {
     let agent = snapshot
         .agents
@@ -284,10 +340,30 @@ pub(super) fn agent_row(
         .cloned()
         .collect::<HashMap<_, _>>();
     let tokens = agent.tokens.iter().cloned().collect::<HashMap<_, _>>();
+    // OpenCode tab children exist only for the local panel (never remote
+    // endpoints) and only from two open root tabs up.
+    let agent_tabs = if include_agent_tabs {
+        agent
+            .agent_tabs
+            .as_ref()
+            .filter(|tabs| tabs.tabs.len() >= 2)
+    } else {
+        None
+    };
+    let has_agent_tabs = agent_tabs.is_some();
+    let tabs_expanded = has_agent_tabs && !agent_tabs_collapsed.contains(pane_id);
+    let effective_status = if has_agent_tabs {
+        // Parent status aggregates all tabs (blocked > working > idle)
+        // in both expanded and collapsed form; unknown-only (including
+        // done, which arrives as unknown) keeps the stock panel status.
+        aggregate_tab_status(agent_tabs.expect("checked above")).unwrap_or(agent.agent_status)
+    } else {
+        agent.agent_status
+    };
     let state_text = labels
-        .get(status_text(agent.agent_status))
+        .get(status_text(effective_status))
         .map(String::as_str)
-        .unwrap_or_else(|| sidebar_status_text(agent.agent_status));
+        .unwrap_or_else(|| sidebar_status_text(effective_status));
     let canonical_agent = agent
         .agent
         .as_deref()
@@ -310,12 +386,176 @@ pub(super) fn agent_row(
         },
         state_text,
     );
+    let mut tab_children = if tabs_expanded {
+        build_tab_children(agent_tabs.expect("checked above"), &agent.pane_id)
+    } else {
+        Vec::new()
+    };
+    let navigate_selected = navigate_agent_target
+        .is_some_and(|target| target.session_id.is_none() && target.pane_id == agent.pane_id);
+    for child in &mut tab_children {
+        child.navigate_selected = navigate_agent_target.is_some_and(|target| {
+            target.pane_id == child.target.pane_id
+                && target.session_id.as_deref() == Some(child.target.session_id.as_str())
+        });
+    }
     Some(AgentRow {
         pane_id: agent.pane_id.clone(),
-        status: agent.agent_status,
+        status: effective_status,
         focused: agent.focused,
         rows,
+        has_agent_tabs,
+        tabs_expanded,
+        navigate_selected,
+        tab_children,
     })
+}
+
+fn aggregate_tab_status(
+    tabs: &crate::protocol::ClientShellAgentTabs,
+) -> Option<crate::api::schema::AgentStatus> {
+    use crate::api::schema::AgentStatus;
+    use crate::protocol::ClientShellAgentTabState;
+    let mut best: Option<AgentStatus> = None;
+    let mut best_rank = 0u8;
+    for tab in &tabs.tabs {
+        let (status, rank) = match tab.state {
+            ClientShellAgentTabState::Blocked => (AgentStatus::Blocked, 3),
+            ClientShellAgentTabState::Working => (AgentStatus::Working, 2),
+            ClientShellAgentTabState::Idle => (AgentStatus::Idle, 1),
+            ClientShellAgentTabState::Unknown => continue,
+        };
+        if rank > best_rank {
+            best = Some(status);
+            best_rank = rank;
+        }
+    }
+    best
+}
+
+fn tab_status_glyph(state: crate::protocol::ClientShellAgentTabState) -> char {
+    use crate::protocol::ClientShellAgentTabState;
+    match state {
+        ClientShellAgentTabState::Blocked => '◐',
+        ClientShellAgentTabState::Working => '●',
+        ClientShellAgentTabState::Idle => '○',
+        ClientShellAgentTabState::Unknown => '–',
+    }
+}
+
+fn sanitize_tab_title(raw: &str, session_id: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        session_id.chars().take(8).collect()
+    } else {
+        cleaned
+    }
+}
+
+fn tab_child_titles(tabs: &crate::protocol::ClientShellAgentTabs) -> Vec<String> {
+    let base = tabs
+        .tabs
+        .iter()
+        .map(|tab| sanitize_tab_title(&tab.title, &tab.session_id))
+        .collect::<Vec<_>>();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for title in &base {
+        *counts.entry(title.as_str()).or_default() += 1;
+    }
+    tabs.tabs
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            let title = &base[index];
+            if counts.get(title.as_str()).copied().unwrap_or(0) < 2 {
+                return title.clone();
+            }
+            // Shortest session-id prefix (>=4 chars) unique within the group.
+            let group = tabs
+                .tabs
+                .iter()
+                .zip(&base)
+                .filter(|(_, other)| *other == title)
+                .map(|(other_tab, _)| other_tab.session_id.as_str())
+                .collect::<Vec<_>>();
+            let id_chars = tab.session_id.chars().count();
+            let mut prefix_len = 4usize;
+            while prefix_len < id_chars
+                && group.iter().any(|other| {
+                    *other != tab.session_id
+                        && other.chars().take(prefix_len).collect::<String>()
+                            == tab.session_id.chars().take(prefix_len).collect::<String>()
+                })
+            {
+                prefix_len += 1;
+            }
+            let prefix: String = tab.session_id.chars().take(prefix_len).collect();
+            format!("{title} ({prefix})")
+        })
+        .collect()
+}
+
+fn build_tab_children(
+    tabs: &crate::protocol::ClientShellAgentTabs,
+    pane_id: &str,
+) -> Vec<AgentTabChildRow> {
+    let titles = tab_child_titles(tabs);
+    let last = tabs.tabs.len().saturating_sub(1);
+    tabs.tabs
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| AgentTabChildRow {
+            target: AgentTabChildTarget {
+                pane_id: pane_id.to_string(),
+                instance_id: tabs.instance_id.clone(),
+                binding_id: tabs.binding_id.clone(),
+                session_id: tab.session_id.clone(),
+            },
+            branch: if index == last { "└─" } else { "├─" },
+            glyph: tab_status_glyph(tab.state),
+            state: tab.state,
+            active: tabs.active_session_id.as_deref() == Some(tab.session_id.as_str()),
+            navigate_selected: false,
+            title: titles[index].clone(),
+        })
+        .collect()
+}
+
+fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if display_width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut width = 0usize;
+    for character in text.chars() {
+        let char_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if width + char_width > max_width - 1 {
+            break;
+        }
+        out.push(character);
+        width += char_width;
+    }
+    out.push('…');
+    out
+}
+
+fn navigation_selection_bg(palette: &Palette) -> ratatui::style::Color {
+    if palette.selection_bg == ratatui::style::Color::Reset {
+        palette.active_row_bg
+    } else {
+        palette.selection_bg
+    }
 }
 
 pub(super) fn render_agent_row(
@@ -325,7 +565,9 @@ pub(super) fn render_agent_row(
     config: &ClientShellConfig,
 ) {
     let palette = &config.palette;
-    let row_style = if row.focused {
+    let row_style = if row.navigate_selected {
+        Style::default().bg(navigation_selection_bg(palette))
+    } else if row.focused {
         Style::default().bg(palette.active_row_bg)
     } else {
         Style::default()
@@ -349,13 +591,21 @@ pub(super) fn render_agent_row(
         vec![vec![crate::ui::ResolvedToken {
             kind: crate::ui::ResolvedTokenKind::StateIcon,
             style: Default::default(),
+            align: crate::config::SidebarTokenAlign::Left,
         }]]
     } else {
         row.rows.clone()
     };
     for (index, tokens) in rows.iter().take(rect.height as usize).enumerate() {
-        let indent = if index == 0 { 1 } else { 3 };
-        let mut spans = vec![ratatui::text::Span::raw(" ".repeat(indent))];
+        let prefix: String = if index == 0 && row.has_agent_tabs {
+            format!("{} ", if row.tabs_expanded { "▾" } else { "▸" })
+        } else if index == 0 {
+            " ".to_string()
+        } else {
+            " ".repeat(3)
+        };
+        let indent_width = display_width(&prefix);
+        let mut spans = vec![ratatui::text::Span::raw(prefix)];
         spans.extend(crate::ui::resolved_token_spans(
             tokens,
             icon,
@@ -364,10 +614,62 @@ pub(super) fn render_agent_row(
             secondary,
             secondary,
             palette,
-            rect.width.saturating_sub(indent as u16) as usize,
+            rect.width.saturating_sub(indent_width as u16) as usize,
         ));
         Paragraph::new(Line::from(spans)).style(row_style).render(
             Rect::new(rect.x, rect.y + index as u16, rect.width, 1),
+            buffer,
+        );
+    }
+    let parent_lines = rows.len();
+    for (index, child) in row.tab_children.iter().enumerate() {
+        let line = parent_lines + index;
+        if line >= rect.height as usize {
+            break;
+        }
+        let child_style = if child.navigate_selected {
+            Style::default()
+                .bg(navigation_selection_bg(palette))
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD)
+        } else if child.active && row.focused {
+            Style::default()
+                .bg(palette.active_row_bg)
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            secondary
+        };
+        let glyph_style = Style::default().fg(status_color(
+            match child.state {
+                crate::protocol::ClientShellAgentTabState::Blocked => {
+                    crate::api::schema::AgentStatus::Blocked
+                }
+                crate::protocol::ClientShellAgentTabState::Working => {
+                    crate::api::schema::AgentStatus::Working
+                }
+                crate::protocol::ClientShellAgentTabState::Idle => {
+                    crate::api::schema::AgentStatus::Idle
+                }
+                crate::protocol::ClientShellAgentTabState::Unknown => row.status,
+            },
+            palette,
+        ));
+        let marker = if child.active { "›" } else { " " };
+        let prefix = format!("  {} {} {} ", child.branch, child.glyph, marker);
+        let prefix_width = display_width(&prefix);
+        let title_budget = (rect.width as usize).saturating_sub(prefix_width);
+        let title = truncate_with_ellipsis(&child.title, title_budget);
+        let spans = vec![
+            ratatui::text::Span::raw("  "),
+            ratatui::text::Span::styled(child.branch.to_string(), secondary),
+            ratatui::text::Span::raw(" "),
+            ratatui::text::Span::styled(child.glyph.to_string(), glyph_style),
+            ratatui::text::Span::raw(format!(" {marker} ")),
+            ratatui::text::Span::styled(title, child_style),
+        ];
+        Paragraph::new(Line::from(spans)).style(child_style).render(
+            Rect::new(rect.x, rect.y + line as u16, rect.width, 1),
             buffer,
         );
     }
@@ -392,5 +694,114 @@ fn sidebar_status_text(status: crate::api::schema::AgentStatus) -> &'static str 
         AgentStatus::Done => "done",
         AgentStatus::Working => "working",
         AgentStatus::Idle | AgentStatus::Unknown => "idle",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{ClientShellAgentTab, ClientShellAgentTabState, ClientShellAgentTabs};
+
+    fn tabs(states: &[ClientShellAgentTabState]) -> ClientShellAgentTabs {
+        ClientShellAgentTabs {
+            instance_id: "i".into(),
+            binding_id: "b".into(),
+            seq: 1,
+            active_session_id: None,
+            tabs: states
+                .iter()
+                .enumerate()
+                .map(|(index, state)| ClientShellAgentTab {
+                    session_id: format!("sess-{index}"),
+                    title: format!("Tab {index}"),
+                    state: *state,
+                })
+                .collect(),
+            result: None,
+        }
+    }
+
+    #[test]
+    fn collapsed_parent_status_uses_blocked_working_idle_priority() {
+        use crate::api::schema::AgentStatus;
+        use ClientShellAgentTabState::*;
+        assert_eq!(
+            aggregate_tab_status(&tabs(&[Idle, Working, Blocked])),
+            Some(AgentStatus::Blocked)
+        );
+        assert_eq!(
+            aggregate_tab_status(&tabs(&[Idle, Working])),
+            Some(AgentStatus::Working)
+        );
+        assert_eq!(
+            aggregate_tab_status(&tabs(&[Unknown, Idle])),
+            Some(AgentStatus::Idle)
+        );
+        assert_eq!(
+            aggregate_tab_status(&tabs(&[Blocked, Working])),
+            Some(AgentStatus::Blocked)
+        );
+        assert_eq!(
+            aggregate_tab_status(&tabs(&[Idle, Idle])),
+            Some(AgentStatus::Idle)
+        );
+        // Done has no client-side tab state; it arrives as Unknown and
+        // never raises the aggregate, so unknown-only stays None.
+        assert_eq!(aggregate_tab_status(&tabs(&[Unknown, Unknown])), None);
+    }
+
+    #[test]
+    fn tab_titles_are_sanitized_and_disambiguated() {
+        assert_eq!(
+            sanitize_tab_title("  Alpha\nBeta\t", "sess-123456"),
+            "Alpha Beta"
+        );
+        assert_eq!(
+            sanitize_tab_title("\u{1b}[31mRed", "sess-123456"),
+            "[31mRed"
+        );
+        assert_eq!(sanitize_tab_title("", "sess-123456"), "sess-123");
+        assert_eq!(sanitize_tab_title(" \n ", "sess-123456"), "sess-123");
+
+        let snapshot = ClientShellAgentTabs {
+            instance_id: "i".into(),
+            binding_id: "b".into(),
+            seq: 1,
+            active_session_id: None,
+            tabs: vec![
+                ClientShellAgentTab {
+                    session_id: "alpha-session-1111".into(),
+                    title: "Same".into(),
+                    state: ClientShellAgentTabState::Idle,
+                },
+                ClientShellAgentTab {
+                    session_id: "alpha-session-2222".into(),
+                    title: "Same".into(),
+                    state: ClientShellAgentTabState::Idle,
+                },
+                ClientShellAgentTab {
+                    session_id: "omega-session-3333".into(),
+                    title: "Other".into(),
+                    state: ClientShellAgentTabState::Idle,
+                },
+            ],
+            result: None,
+        };
+        let titles = tab_child_titles(&snapshot);
+        assert_eq!(titles[2], "Other");
+        assert!(titles[0].starts_with("Same ("), "{titles:?}");
+        assert!(titles[1].starts_with("Same ("), "{titles:?}");
+        assert_ne!(titles[0], titles[1]);
+    }
+
+    #[test]
+    fn tab_title_truncation_preserves_ellipsis_within_width() {
+        let truncated = truncate_with_ellipsis("abcdefghij", 5);
+        assert_eq!(display_width(&truncated), 5);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncate_with_ellipsis("abc", 5), "abc");
+        let wide = truncate_with_ellipsis("日本語タイトルです", 6);
+        assert!(display_width(&wide) <= 6, "{wide}");
+        assert!(wide.ends_with('…'));
     }
 }

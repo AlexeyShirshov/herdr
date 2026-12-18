@@ -542,6 +542,12 @@
           "description": "Open the workspace navigation surface."
         },
         {
+          "key": "keys.agent_navigation",
+          "type": "keybinding",
+          "default": "unset",
+          "description": "Open keyboard navigation over the agents list."
+        },
+        {
           "key": "keys.goto",
           "type": "keybinding",
           "default": "\"prefix+g\"",

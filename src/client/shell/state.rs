@@ -95,11 +95,14 @@ pub(super) struct ShellHitMap {
     pub(super) pane_splits: Vec<PaneSplitHit>,
     pub(super) agents: Vec<(Rect, String)>,
     pub(super) endpoint_agents: Vec<(Rect, ClientEndpointId, String)>,
+    pub(super) agent_tab_toggles: Vec<(Rect, String)>,
+    pub(super) agent_tab_children: Vec<(Rect, AgentTabChildTarget)>,
     pub(super) agent_body: Rect,
     pub(super) agent_scrollbar: Rect,
     pub(super) agent_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(super) agent_max_scroll: usize,
     pub(super) agent_sort_toggle: Rect,
+    pub(super) spaces_hide_toggle: Rect,
     pub(super) sidebar_divider: Rect,
     pub(super) sidebar_section_divider: Rect,
     pub(super) sidebar_toggle: Rect,
@@ -138,6 +141,34 @@ pub(super) struct ShellHitMap {
     pub(super) release_notes_scrollbar: Rect,
     pub(super) release_notes_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(super) release_notes_max_scroll: usize,
+}
+
+/// Stable click address of one rendered OpenCode tab child row, captured
+/// from the frame that produced the hit rect (never from an index/title).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AgentTabChildTarget {
+    pub(super) pane_id: String,
+    pub(super) instance_id: String,
+    pub(super) binding_id: String,
+    pub(super) session_id: String,
+}
+
+/// Keyboard-navigation cursor over the agents list: a parent row
+/// (`session_id: None`) or one OpenCode tab child of a parent pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AgentNavigationTarget {
+    pub(super) pane_id: String,
+    pub(super) session_id: Option<String>,
+}
+
+/// One outstanding OpenCode tab focus intent in this UI instance. At most one
+/// is live at a time; anything that supersedes it bumps the generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingAgentTabFocus {
+    pub(super) generation: u64,
+    pub(super) request_id: String,
+    pub(super) target: AgentTabChildTarget,
+    pub(super) deadline: std::time::Instant,
 }
 
 #[derive(Clone)]
@@ -882,7 +913,19 @@ pub(crate) struct ClientShellState {
     pub(super) tab_press: Option<ClientTabPress>,
     pub(super) collapsed_groups: HashSet<String>,
     pub(super) remote_collapsed_groups: HashMap<ClientEndpointId, HashSet<String>>,
+    /// Panes whose OpenCode tab children the user manually collapsed in this
+    /// UI instance (memory only; survives 2->1->2 tab count changes).
+    pub(super) agent_tabs_collapsed: HashSet<String>,
+    pub(super) agent_tab_focus_pending: Option<PendingAgentTabFocus>,
+    pub(super) agent_tab_focus_generation: u64,
+    pub(super) next_agent_tab_focus_id: u64,
+    /// (generation, pane_id, session_id) whose confirmed tab focus is queued
+    /// for the next tick drain.
+    pub(super) agent_tab_focus_ready: Option<(u64, String, String)>,
     pub(super) workspace_scroll: usize,
+    /// Spaces header eye toggle: when true only the active workspace is
+    /// shown. In-memory only (not persisted); resets with the client.
+    pub(super) hide_inactive_workspaces: bool,
     pub(super) agent_scroll: usize,
     pub(super) pending_agent_reveal: Option<(ClientEndpointId, String)>,
     pub(super) tab_scroll: usize,
@@ -901,6 +944,7 @@ pub(crate) struct ClientShellState {
     pub(super) collapsed_endpoints: HashSet<ClientEndpointId>,
     pub(super) mode: ClientShellMode,
     pub(super) navigate_workspace_id: Option<WorkspaceNavigationTarget>,
+    pub(super) navigate_agent_target: Option<AgentNavigationTarget>,
     pub(super) pending_workspace_highlight: Option<PendingWorkspaceHighlight>,
     pub(super) reveal_navigation_workspace: bool,
     pub(super) overlay: Option<ClientShellOverlay>,
@@ -1056,7 +1100,13 @@ impl ClientShellState {
             tab_press: None,
             collapsed_groups: preferences.collapsed_groups.into_iter().collect(),
             remote_collapsed_groups,
+            agent_tabs_collapsed: HashSet::new(),
+            agent_tab_focus_pending: None,
+            agent_tab_focus_generation: 0,
+            next_agent_tab_focus_id: 1,
+            agent_tab_focus_ready: None,
             workspace_scroll: 0,
+            hide_inactive_workspaces: false,
             agent_scroll: 0,
             pending_agent_reveal: None,
             tab_scroll: 0,
@@ -1075,6 +1125,7 @@ impl ClientShellState {
             collapsed_endpoints: HashSet::new(),
             mode: ClientShellMode::Terminal,
             navigate_workspace_id: None,
+            navigate_agent_target: None,
             pending_workspace_highlight: None,
             reveal_navigation_workspace: false,
             overlay,
@@ -1143,8 +1194,10 @@ impl ClientShellState {
         {
             self.mode = self.copy_or_terminal_mode();
             self.navigate_workspace_id = None;
+            self.navigate_agent_target = None;
         } else {
             self.mode = ClientShellMode::Navigate;
+            self.navigate_agent_target = None;
         }
         true
     }
@@ -1294,6 +1347,198 @@ impl ClientShellState {
         self.copy_feedback_deadline = None;
         self.host_mouse_pixels = None;
         self.dismissed_product_announcement = None;
+        self.agent_tabs_collapsed.clear();
+        self.navigate_agent_target = None;
+        self.cancel_agent_tab_focus();
+    }
+
+    /// Cancel any outstanding tab-focus intent, superseding it with a newer
+    /// navigation generation so late confirmations cannot take focus.
+    pub(super) fn cancel_agent_tab_focus(&mut self) {
+        self.agent_tab_focus_generation = self.agent_tab_focus_generation.saturating_add(1);
+        self.agent_tab_focus_pending = None;
+        self.agent_tab_focus_ready = None;
+    }
+
+    pub(super) fn toggle_agent_tabs_collapsed(&mut self, pane_id: &str) {
+        if !self.agent_tabs_collapsed.remove(pane_id) {
+            self.agent_tabs_collapsed.insert(pane_id.to_string());
+        }
+    }
+
+    fn snapshot_agent_tabs(&self, pane_id: &str) -> Option<crate::protocol::ClientShellAgentTabs> {
+        self.snapshot
+            .as_deref()
+            .and_then(|snapshot| snapshot.agents.iter().find(|a| a.pane_id == pane_id))
+            .and_then(|agent| agent.agent_tabs.clone())
+    }
+
+    /// Start (or immediately satisfy) a tab focus intent from a rendered
+    /// child row. The target address is frozen from the rendered frame.
+    pub(super) fn request_agent_tab_focus(
+        &mut self,
+        target: AgentTabChildTarget,
+        outcome: &mut ClientShellInput,
+    ) {
+        let tabs = self.snapshot_agent_tabs(&target.pane_id);
+        let valid = tabs.as_ref().is_some_and(|tabs| {
+            tabs.instance_id == target.instance_id
+                && tabs.binding_id == target.binding_id
+                && tabs
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.session_id == target.session_id)
+        });
+        if !valid {
+            self.cancel_agent_tab_focus();
+            self.set_endpoint_error("OpenCode tab unavailable");
+            outcome.repaint = true;
+            return;
+        }
+        let tabs = tabs.expect("validated above");
+        if tabs.active_session_id.as_deref() == Some(target.session_id.as_str()) {
+            // Already the active tab: ordinary pane focus.
+            self.push_endpoint_method(
+                crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                    pane_id: target.pane_id.clone(),
+                }),
+                outcome,
+            );
+            return;
+        }
+        self.cancel_agent_tab_focus();
+        let generation = self.agent_tab_focus_generation;
+        let request_id = format!("agent-tab-{}-{}", generation, self.next_agent_tab_focus_id);
+        self.next_agent_tab_focus_id = self.next_agent_tab_focus_id.saturating_add(1);
+        self.agent_tab_focus_pending = Some(PendingAgentTabFocus {
+            generation,
+            request_id: request_id.clone(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+            target: target.clone(),
+        });
+        let sent = self.push_endpoint_method_with_kind(
+            crate::api::schema::Method::PaneRequestAgentTabFocus(
+                crate::api::schema::PaneRequestAgentTabFocusParams {
+                    pane_id: target.pane_id,
+                    instance_id: target.instance_id,
+                    binding_id: target.binding_id,
+                    session_id: target.session_id,
+                    request_id,
+                },
+            ),
+            PendingEndpointKind::Generic,
+            outcome,
+        );
+        if !sent {
+            self.agent_tab_focus_pending = None;
+        }
+    }
+
+    /// Match a freshly applied snapshot against the pending intent and any
+    /// queued confirmed focus. A plain snapshot never confirms focus; only a
+    /// result carrying our request_id and the target as active tab does.
+    fn process_agent_tab_focus_snapshot(&mut self) {
+        if let Some((generation, pane_id, session_id)) = self.agent_tab_focus_ready.clone() {
+            if generation != self.agent_tab_focus_generation {
+                self.agent_tab_focus_ready = None;
+            } else if let Some(tabs) = self.snapshot_agent_tabs(&pane_id) {
+                if tabs.active_session_id.as_deref() != Some(session_id.as_str()) {
+                    self.agent_tab_focus_ready = None;
+                }
+            }
+        }
+        let Some(pending) = self.agent_tab_focus_pending.clone() else {
+            return;
+        };
+        if std::time::Instant::now() >= pending.deadline {
+            self.cancel_agent_tab_focus();
+            self.set_endpoint_error("OpenCode tab unavailable");
+            return;
+        }
+        let Some(tabs) = self.snapshot_agent_tabs(&pending.target.pane_id) else {
+            self.cancel_agent_tab_focus();
+            self.set_endpoint_error("OpenCode tab unavailable");
+            return;
+        };
+        if tabs.instance_id != pending.target.instance_id
+            || tabs.binding_id != pending.target.binding_id
+        {
+            self.cancel_agent_tab_focus();
+            self.set_endpoint_error("OpenCode tab unavailable");
+            return;
+        }
+        if !tabs
+            .tabs
+            .iter()
+            .any(|tab| tab.session_id == pending.target.session_id)
+        {
+            self.cancel_agent_tab_focus();
+            self.set_endpoint_error("OpenCode tab unavailable");
+            return;
+        }
+        let Some(result) = &tabs.result else {
+            return;
+        };
+        if result.request_id != pending.request_id {
+            return;
+        }
+        match result.outcome {
+            crate::protocol::ClientShellAgentTabOutcome::Focused
+                if tabs.active_session_id.as_deref()
+                    == Some(pending.target.session_id.as_str()) =>
+            {
+                self.agent_tab_focus_pending = None;
+                self.agent_tab_focus_ready = Some((
+                    pending.generation,
+                    pending.target.pane_id.clone(),
+                    pending.target.session_id.clone(),
+                ));
+            }
+            crate::protocol::ClientShellAgentTabOutcome::Focused => {
+                // The TUI moved on; never steal focus for a stale confirmation.
+                self.cancel_agent_tab_focus();
+            }
+            crate::protocol::ClientShellAgentTabOutcome::Failed => {
+                self.cancel_agent_tab_focus();
+                self.set_endpoint_error("OpenCode tab unavailable");
+            }
+        }
+    }
+
+    /// Drain a confirmed tab focus (once, in this UI only) and expire stale
+    /// intents. Returns true when a repaint is warranted.
+    pub(crate) fn tick_agent_tab_focus(
+        &mut self,
+        now: std::time::Instant,
+        outcome: &mut ClientShellInput,
+    ) -> bool {
+        let mut repaint = false;
+        if self
+            .agent_tab_focus_pending
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline)
+        {
+            self.cancel_agent_tab_focus();
+            self.set_endpoint_error("OpenCode tab unavailable");
+            repaint = true;
+        }
+        if let Some((generation, pane_id, session_id)) = self.agent_tab_focus_ready.take() {
+            repaint = true;
+            if generation == self.agent_tab_focus_generation {
+                let still_active = self.snapshot_agent_tabs(&pane_id).is_some_and(|tabs| {
+                    tabs.active_session_id.as_deref() == Some(session_id.as_str())
+                });
+                if still_active {
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                            pane_id,
+                        }),
+                        outcome,
+                    );
+                }
+            }
+        }
+        repaint
     }
 
     pub(super) fn apply_active_snapshot(
@@ -1392,6 +1637,17 @@ impl ClientShellState {
             .filter(|previous| Some(previous.as_str()) != snapshot.focused_pane_id.as_deref())
         {
             self.previous_pane_id = Some(previous.clone());
+            // An explicit focus change elsewhere supersedes a pending tab
+            // focus intent (unless it landed on the intended pane itself).
+            if self
+                .agent_tab_focus_pending
+                .as_ref()
+                .is_some_and(|pending| {
+                    snapshot.focused_pane_id.as_deref() != Some(pending.target.pane_id.as_str())
+                })
+            {
+                self.cancel_agent_tab_focus();
+            }
         }
         if snapshot_keybindings_changed {
             if let Err(err) = self.config.apply_snapshot_keybindings(
@@ -1514,7 +1770,10 @@ impl ClientShellState {
                 }
             }
         }
-        if self.mode == ClientShellMode::Navigate && self.navigate_workspace_id.is_none() {
+        if self.mode == ClientShellMode::Navigate
+            && self.navigate_workspace_id.is_none()
+            && self.navigate_agent_target.is_none()
+        {
             self.navigate_workspace_id = snapshot
                 .focused_workspace_id
                 .as_deref()
@@ -1586,6 +1845,7 @@ impl ClientShellState {
             }
         }
         self.snapshot = Some(snapshot);
+        self.process_agent_tab_focus_snapshot();
         self.reconcile_pending_workspace_highlight();
         let pending_surface = self.pending_pane_surface.take();
         if let Some(surface) = pending_surface {
@@ -1883,6 +2143,11 @@ impl ClientShellState {
         self.selection_autoscroll_deadline
             .into_iter()
             .chain(self.selection_repaint_deadline)
+            .chain(
+                self.agent_tab_focus_pending
+                    .as_ref()
+                    .map(|pending| pending.deadline),
+            )
             .min()
             .map(|deadline| deadline.saturating_duration_since(now).min(default))
             .unwrap_or(default)

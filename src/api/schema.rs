@@ -205,6 +205,10 @@ pub enum Method {
     PaneReportAgent(PaneReportAgentParams),
     #[serde(rename = "pane.report_agent_session")]
     PaneReportAgentSession(PaneReportAgentSessionParams),
+    #[serde(rename = "pane.report_agent_tabs")]
+    PaneReportAgentTabs(PaneReportAgentTabsParams),
+    #[serde(rename = "pane.request_agent_tab_focus")]
+    PaneRequestAgentTabFocus(PaneRequestAgentTabFocusParams),
     #[serde(rename = "pane.report_metadata")]
     PaneReportMetadata(PaneReportMetadataParams),
     #[serde(rename = "pane.clear_agent_authority")]

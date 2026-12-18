@@ -184,7 +184,10 @@ pub enum ResponseResult {
     AgentExplain {
         explain: serde_json::Value,
     },
-    SubscriptionStarted {},
+    SubscriptionStarted {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        agent_tab_bindings: Vec<AgentTabBindingInfo>,
+    },
     WaitMatched {
         event: EventEnvelope,
     },
@@ -278,6 +281,13 @@ pub enum ResponseResult {
         projection_revision: u64,
     },
     Ok {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentTabBindingInfo {
+    pub pane_id: String,
+    pub instance_id: String,
+    pub binding_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

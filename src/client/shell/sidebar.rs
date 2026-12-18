@@ -225,8 +225,60 @@ pub(crate) fn render_sidebar(
             .fg(palette.overlay0)
             .add_modifier(Modifier::BOLD),
     );
+    // Eye toggle at the right edge of the Spaces header: eye-slash
+    // (accent) while inactive spaces are hidden, plain eye otherwise.
+    // Nerd Font glyphs render wider than one cell in the terminal, so
+    // reserve two cells for the glyph plus two empty columns before the
+    // sidebar divider; at the very edge the icon was clipped in half.
+    const HIDE_TOGGLE_GLYPH_WIDTH: u16 = 2;
+    const HIDE_TOGGLE_RIGHT_MARGIN: u16 = 2;
+    let hide_toggle_rect = Rect::new(
+        workspace_area
+            .right()
+            .saturating_sub(HIDE_TOGGLE_RIGHT_MARGIN + HIDE_TOGGLE_GLYPH_WIDTH),
+        workspace_area.y,
+        HIDE_TOGGLE_GLYPH_WIDTH,
+        1,
+    );
+    let hide_toggle_available = workspace_area.width >= 12 && workspace_area.height > 0;
+    hits.spaces_hide_toggle = if config.mouse_capture && hide_toggle_available {
+        hide_toggle_rect
+    } else {
+        Rect::default()
+    };
+    if hide_toggle_available {
+        let (glyph, style) = if state.hide_inactive_workspaces {
+            (
+                "\u{f070}",
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            ("\u{f06e}", Style::default().fg(palette.overlay0))
+        };
+        put_text(
+            buffer,
+            hide_toggle_rect.x,
+            hide_toggle_rect.y,
+            hide_toggle_rect.width,
+            glyph,
+            style,
+        );
+    }
 
     let entries = workspace_entries(snapshot, state.collapsed_groups);
+    let entries = if state.hide_inactive_workspaces {
+        match active_workspace_index(snapshot, state) {
+            Some(active) => entries
+                .into_iter()
+                .filter(|entry| entry.index == active)
+                .collect(),
+            None => entries,
+        }
+    } else {
+        entries
+    };
     let body = Rect::new(
         workspace_area.x,
         workspace_area.y.saturating_add(WORKSPACE_HEADER_ROWS),
@@ -436,6 +488,8 @@ pub(crate) fn render_sidebar(
         snapshot,
         config,
         state.agent_scroll,
+        state.agent_tabs_collapsed,
+        state.navigate_agent_target,
         hits,
     );
 
@@ -453,6 +507,34 @@ pub(crate) fn render_sidebar(
         "«",
         Style::default().fg(palette.overlay0),
     );
+}
+
+/// The active workspace for the hide-inactive filter: the focused
+/// workspace (containing the focused pane), falling back to the
+/// workspace selected in the sidebar list.
+fn active_workspace_index(
+    snapshot: &ClientShellSnapshot,
+    state: &ShellRenderState<'_>,
+) -> Option<usize> {
+    snapshot
+        .workspaces
+        .iter()
+        .position(|workspace| workspace.focused)
+        .or_else(|| {
+            snapshot.focused_workspace_id.as_deref().and_then(|id| {
+                snapshot
+                    .workspaces
+                    .iter()
+                    .position(|workspace| workspace.workspace_id == id)
+            })
+        })
+        .or_else(|| {
+            state.selected_workspace_id.and_then(|target| {
+                snapshot.workspaces.iter().position(|workspace| {
+                    target.matches(state.active_endpoint_id, &workspace.workspace_id)
+                })
+            })
+        })
 }
 
 pub(crate) fn workspace_entries(

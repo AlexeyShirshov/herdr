@@ -10,11 +10,11 @@ use crate::api::schema::{
     PaneNeighborParams, PaneNeighborResult, PaneProcessInfo, PaneProcessInfoParams,
     PaneProcessInfoProcess, PaneReadParams, PaneReadResult, PaneReleaseAgentParams,
     PaneRenameParams, PaneReportAgentParams, PaneReportAgentSessionParams,
-    PaneReportMetadataParams, PaneResizeParams, PaneResizeReason, PaneResizeResult,
-    PaneScrollParams, PaneSelectionReadParams, PaneSendInputParams, PaneSendKeysParams,
-    PaneSendTextParams, PaneSplitParams, PaneSwapParams, PaneSwapReason, PaneSwapResult,
-    PaneTarget, PaneTextPoint, PaneTextRange, PaneZoomMode, PaneZoomParams, PaneZoomReason,
-    PaneZoomResult, ResponseResult,
+    PaneReportAgentTabsParams, PaneReportMetadataParams, PaneRequestAgentTabFocusParams,
+    PaneResizeParams, PaneResizeReason, PaneResizeResult, PaneScrollParams,
+    PaneSelectionReadParams, PaneSendInputParams, PaneSendKeysParams, PaneSendTextParams,
+    PaneSplitParams, PaneSwapParams, PaneSwapReason, PaneSwapResult, PaneTarget, PaneTextPoint,
+    PaneTextRange, PaneZoomMode, PaneZoomParams, PaneZoomReason, PaneZoomResult, ResponseResult,
 };
 use crate::app::actions::{PaneZoomCommand, PaneZoomNoopReason};
 use crate::app::App;
@@ -1640,6 +1640,86 @@ impl App {
             params.seq.filter(|_| applied),
             applied.then_some(params.resume_argv).flatten(),
         )
+    }
+
+    pub(super) fn handle_pane_report_agent_tabs(
+        &mut self,
+        id: String,
+        params: PaneReportAgentTabsParams,
+    ) -> String {
+        let Some((ws_idx, _pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let _ = ws_idx;
+        // Drop snapshots for panes that no longer exist.
+        let live_panes = self.state.agent_tabs.keys().cloned().collect::<Vec<_>>();
+        for stale in live_panes {
+            if self.parse_pane_id(&stale).is_none() {
+                self.state.agent_tabs.remove(&stale);
+            }
+        }
+        let public_pane_id = params.pane_id.clone();
+        let live_binding = self.event_hub.current_agent_tabs_binding(&public_pane_id);
+        let stored = self.state.agent_tabs.get(&public_pane_id);
+        match crate::app::state::AgentTabsSnapshot::accept(&params, live_binding.as_ref(), stored) {
+            Ok(snapshot) => {
+                self.state.agent_tabs.insert(public_pane_id, snapshot);
+                encode_success(id, ResponseResult::Ok {})
+            }
+            Err(message) => encode_error(id, "invalid_agent_tabs", message),
+        }
+    }
+
+    pub(super) fn handle_pane_request_agent_tab_focus(
+        &mut self,
+        id: String,
+        params: PaneRequestAgentTabFocusParams,
+    ) -> String {
+        let Some((ws_idx, _pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let workspace_id = self.public_workspace_id(ws_idx);
+        let unavailable = |id: String| {
+            encode_error(
+                id,
+                "agent_tab_unavailable",
+                "OpenCode tab is no longer available",
+            )
+        };
+        if params.request_id.is_empty()
+            || params.session_id.is_empty()
+            || !self.event_hub.agent_tabs_binding_is_current(
+                &params.pane_id,
+                &params.instance_id,
+                &params.binding_id,
+            )
+        {
+            return unavailable(id);
+        }
+        let Some(snapshot) = self.state.agent_tabs.get(&params.pane_id) else {
+            return unavailable(id);
+        };
+        if snapshot.instance_id != params.instance_id
+            || snapshot.binding_id != params.binding_id
+            || !snapshot
+                .tabs
+                .iter()
+                .any(|tab| tab.session_id == params.session_id)
+        {
+            return unavailable(id);
+        }
+        self.emit_event(EventEnvelope {
+            event: EventKind::PaneAgentTabFocusRequested,
+            data: EventData::PaneAgentTabFocusRequested {
+                pane_id: params.pane_id,
+                workspace_id,
+                instance_id: params.instance_id,
+                binding_id: params.binding_id,
+                session_id: params.session_id,
+                request_id: params.request_id,
+            },
+        });
+        encode_success(id, ResponseResult::Ok {})
     }
 
     /// A resume command belongs to the session it was reported with, so it is

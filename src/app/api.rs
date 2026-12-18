@@ -1192,6 +1192,12 @@ impl App {
             Method::PaneReportAgentSession(params) => {
                 return self.handle_pane_report_agent_session(request.id, params);
             }
+            Method::PaneReportAgentTabs(params) => {
+                return self.handle_pane_report_agent_tabs(request.id, params);
+            }
+            Method::PaneRequestAgentTabFocus(params) => {
+                return self.handle_pane_request_agent_tab_focus(request.id, params);
+            }
             Method::PaneReportMetadata(params) => {
                 return self.handle_pane_report_metadata(request.id, params);
             }

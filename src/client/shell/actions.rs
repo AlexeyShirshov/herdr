@@ -154,8 +154,19 @@ impl ClientShellState {
                     self.reveal_mobile_workspace = false;
                     self.mode = ClientShellMode::Navigate;
                     self.navigate_workspace_id = self.focused_navigation_target();
+                    self.navigate_agent_target = None;
                     self.reveal_navigation_workspace = true;
                     outcome.repaint = true;
+                    return;
+                }
+                if action == crate::input::KeybindAction::AgentNavigation {
+                    if let Some(target) = self.focused_agent_navigation_target() {
+                        self.pending_workspace_highlight = None;
+                        self.mode = ClientShellMode::Navigate;
+                        self.navigate_workspace_id = None;
+                        self.navigate_agent_target = Some(target);
+                        outcome.repaint = true;
+                    }
                     return;
                 }
                 if action == crate::input::KeybindAction::EnterResizeMode {
@@ -370,6 +381,9 @@ impl ClientShellState {
         };
         if changes_focus {
             outcome.repaint |= self.pending_workspace_highlight.take().is_some();
+            // Explicit focus navigation in this UI supersedes any pending
+            // OpenCode tab switch; late confirmations must not steal focus.
+            self.cancel_agent_tab_focus();
         }
         if !self.endpoint_is_online(&self.active_endpoint_id) {
             let label = self.active_endpoint_label().to_owned();

@@ -2038,6 +2038,12 @@ impl ClientShellState {
                     outcome.repaint = true;
                     return;
                 }
+                if super::contains(self.hits.spaces_hide_toggle, point) {
+                    self.hide_inactive_workspaces = !self.hide_inactive_workspaces;
+                    self.workspace_scroll = 0;
+                    outcome.repaint = true;
+                    return;
+                }
                 if self.handle_endpoint_machine_click(point, outcome) {
                     return;
                 }
@@ -2142,6 +2148,29 @@ impl ClientShellState {
                     return;
                 }
                 if self.handle_endpoint_agent_click(point, outcome) {
+                    return;
+                }
+                // OpenCode tab arrow: only toggles this agent's child list in
+                // this UI instance; it never moves focus or cancels intents.
+                let agent_tab_toggle = self
+                    .hits
+                    .agent_tab_toggles
+                    .iter()
+                    .find(|(rect, _)| super::contains(*rect, point))
+                    .map(|(_, pane_id)| pane_id.clone());
+                if let Some(pane_id) = agent_tab_toggle {
+                    self.toggle_agent_tabs_collapsed(&pane_id);
+                    outcome.repaint = true;
+                    return;
+                }
+                let agent_tab_child = self
+                    .hits
+                    .agent_tab_children
+                    .iter()
+                    .find(|(rect, _)| super::contains(*rect, point))
+                    .map(|(_, target)| target.clone());
+                if let Some(target) = agent_tab_child {
+                    self.request_agent_tab_focus(target, outcome);
                     return;
                 }
                 let agent_pane_id = self

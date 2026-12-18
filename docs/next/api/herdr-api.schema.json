@@ -710,6 +710,42 @@
             },
             {
               "properties": {
+                "binding_id": {
+                  "type": "string"
+                },
+                "instance_id": {
+                  "type": "string"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "request_id": {
+                  "type": "string"
+                },
+                "session_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_agent_tab_focus_requested",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "instance_id",
+                "binding_id",
+                "session_id",
+                "request_id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "layout": {
                   "$ref": "#/schemas/event/$defs/PaneLayoutSnapshot"
                 },
@@ -753,6 +789,7 @@
             "pane_exited",
             "pane_agent_detected",
             "pane_agent_status_changed",
+            "pane_agent_tab_focus_requested",
             "layout_updated"
           ],
           "type": "string"
@@ -1378,6 +1415,56 @@
             "working",
             "blocked",
             "done",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "AgentTabFocusOutcome": {
+          "enum": [
+            "focused",
+            "failed"
+          ],
+          "type": "string"
+        },
+        "AgentTabFocusResult": {
+          "properties": {
+            "outcome": {
+              "$ref": "#/schemas/request/$defs/AgentTabFocusOutcome"
+            },
+            "request_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "request_id",
+            "outcome"
+          ],
+          "type": "object"
+        },
+        "AgentTabReport": {
+          "properties": {
+            "session_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/schemas/request/$defs/AgentTabState",
+              "default": "unknown"
+            },
+            "title": {
+              "default": "",
+              "type": "string"
+            }
+          },
+          "required": [
+            "session_id"
+          ],
+          "type": "object"
+        },
+        "AgentTabState": {
+          "enum": [
+            "blocked",
+            "working",
+            "idle",
             "unknown"
           ],
           "type": "string"
@@ -2997,6 +3084,60 @@
           ],
           "type": "object"
         },
+        "PaneReportAgentTabsParams": {
+          "properties": {
+            "active_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "binding_id": {
+              "type": "string"
+            },
+            "instance_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/AgentTabFocusResult"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "source": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tabs": {
+              "default": [],
+              "items": {
+                "$ref": "#/schemas/request/$defs/AgentTabReport"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "pane_id",
+            "instance_id",
+            "binding_id",
+            "seq"
+          ],
+          "type": "object"
+        },
         "PaneReportMetadataParams": {
           "properties": {
             "agent": {
@@ -3081,6 +3222,33 @@
           "required": [
             "pane_id",
             "source"
+          ],
+          "type": "object"
+        },
+        "PaneRequestAgentTabFocusParams": {
+          "properties": {
+            "binding_id": {
+              "type": "string"
+            },
+            "instance_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "instance_id",
+            "binding_id",
+            "session_id",
+            "request_id"
           ],
           "type": "object"
         },
@@ -4253,6 +4421,26 @@
               "required": [
                 "type",
                 "pane_id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "instance_id": {
+                  "type": "string"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane.agent_tab_focus_requested",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "instance_id"
               ],
               "type": "object"
             },
@@ -5964,6 +6152,38 @@
         {
           "properties": {
             "method": {
+              "const": "pane.report_agent_tabs",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneReportAgentTabsParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.request_agent_tab_focus",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneRequestAgentTabFocusParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.report_metadata",
               "type": "string"
             },
@@ -6380,6 +6600,37 @@
           ],
           "type": "object"
         },
+        "PaneAgentTabFocusRequestedEvent": {
+          "properties": {
+            "binding_id": {
+              "type": "string"
+            },
+            "instance_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "workspace_id",
+            "instance_id",
+            "binding_id",
+            "session_id",
+            "request_id"
+          ],
+          "type": "object"
+        },
         "PaneOutputMatchedEvent": {
           "properties": {
             "matched_line": {
@@ -6510,6 +6761,9 @@
             },
             {
               "$ref": "#/schemas/subscription_event/$defs/PaneScrollChangedEvent"
+            },
+            {
+              "$ref": "#/schemas/subscription_event/$defs/PaneAgentTabFocusRequestedEvent"
             }
           ]
         },
@@ -6517,7 +6771,8 @@
           "enum": [
             "pane.output_matched",
             "pane.agent_status_changed",
-            "pane.scroll_changed"
+            "pane.scroll_changed",
+            "pane.agent_tab_focus_requested"
           ],
           "type": "string"
         }
@@ -6775,6 +7030,25 @@
             "unknown"
           ],
           "type": "string"
+        },
+        "AgentTabBindingInfo": {
+          "properties": {
+            "binding_id": {
+              "type": "string"
+            },
+            "instance_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "instance_id",
+            "binding_id"
+          ],
+          "type": "object"
         },
         "ClientWindowTitleReason": {
           "enum": [
@@ -7423,6 +7697,42 @@
             },
             {
               "properties": {
+                "binding_id": {
+                  "type": "string"
+                },
+                "instance_id": {
+                  "type": "string"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "request_id": {
+                  "type": "string"
+                },
+                "session_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_agent_tab_focus_requested",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "instance_id",
+                "binding_id",
+                "session_id",
+                "request_id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "layout": {
                   "$ref": "#/schemas/success_response/$defs/PaneLayoutSnapshot"
                 },
@@ -7481,6 +7791,7 @@
             "pane_exited",
             "pane_agent_detected",
             "pane_agent_status_changed",
+            "pane_agent_tab_focus_requested",
             "layout_updated"
           ],
           "type": "string"
@@ -9911,6 +10222,12 @@
             },
             {
               "properties": {
+                "agent_tab_bindings": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AgentTabBindingInfo"
+                  },
+                  "type": "array"
+                },
                 "type": {
                   "const": "subscription_started",
                   "type": "string"

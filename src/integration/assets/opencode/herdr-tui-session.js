@@ -12,8 +12,29 @@ const SELECTION_RETRY_DELAYS_MS = [100, 400, 1_000];
 
 function requestOnce(sessionID, state, seq, isCurrent = () => true) {
   const paneId = process.env.HERDR_PANE_ID;
+  if (!paneId) {
+    return Promise.resolve(true);
+  }
+  return requestWithParams(
+    state === undefined ? "pane.report_agent_session" : "pane.report_agent",
+    {
+      pane_id: paneId,
+      source: SOURCE,
+      agent: AGENT,
+      agent_session_id: sessionID,
+      ...(state === undefined ? { session_start_source: "select" } : { state, seq }),
+    },
+    isCurrent,
+  );
+}
+
+function makeInstanceId() {
+  return `oc-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function requestWithParams(method, params, isCurrent = () => true) {
   const socketPath = process.env.HERDR_SOCKET_PATH;
-  if (!paneId || !socketPath) {
+  if (!socketPath) {
     return Promise.resolve(true);
   }
 
@@ -23,14 +44,8 @@ function requestOnce(sessionID, state, seq, isCurrent = () => true) {
     id: `${SOURCE}:tui:${Date.now()}:${Math.floor(Math.random() * 1_000_000)
       .toString()
       .padStart(6, "0")}`,
-    method: state === undefined ? "pane.report_agent_session" : "pane.report_agent",
-    params: {
-      pane_id: paneId,
-      source: SOURCE,
-      agent: AGENT,
-      agent_session_id: sessionID,
-      ...(state === undefined ? { session_start_source: "select" } : { state, seq }),
-    },
+    method,
+    params,
   };
 
   return new Promise((resolve) => {
@@ -421,6 +436,21 @@ function setup(api) {
   // cache reflects it, so late hydration cannot undo a reply or lose an ask.
   const blockerChanges = new Map();
 
+  // OpenCode root-tab reporting over the Herdr socket. The instance id is
+  // fresh per setup; the binding id comes from the subscription ack and
+  // changes on every reconnect. Reports use short connections (like the
+  // agent reports above); the subscription stream only delivers requests.
+  const tabInstanceId = makeInstanceId();
+  let tabBindingId;
+  let tabSocket;
+  let tabSeq = 0;
+  let tabLastSignature = "";
+  let tabChain = Promise.resolve();
+  let tabReconnectTimer;
+  let tabStopped = false;
+  let tabUnavailable = false;
+  let tabConnectFailures = 0;
+
   function root(id) {
     const seen = new Set();
     while (typeof id === "string" && !seen.has(id)) {
@@ -506,6 +536,307 @@ function setup(api) {
     return changed;
   }
 
+  function tabsApi() {
+    try {
+      return api.ui?.tabs;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // Open root tabs in OpenCode order (never project history or sub-agents).
+  // With tabs disabled/unavailable this is the single selected root session.
+  function rootTabEntries() {
+    const tabs = tabsApi();
+    let list;
+    if (tabs && typeof tabs.list === "function") {
+      try {
+        const enabled = typeof tabs.enabled === "function" ? tabs.enabled() : true;
+        if (enabled) list = tabs.list();
+      } catch {
+        list = undefined;
+      }
+    }
+    if (!Array.isArray(list)) {
+      if (!selected) return [];
+      const id = root(selected) ?? selected;
+      return [{ sessionID: id, active: true, busy: state === "working" }];
+    }
+    const out = [];
+    const seen = new Set();
+    for (const entry of list) {
+      const rawID = entry?.sessionID ?? entry?.session_id ?? entry?.id;
+      if (typeof rawID !== "string" || !rawID) continue;
+      const id = root(rawID) ?? rawID;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        sessionID: id,
+        active: entry?.active === true,
+        busy: typeof entry?.busy === "boolean" ? entry.busy : undefined,
+      });
+    }
+    return out;
+  }
+
+  // true: a permission/form is pending for this root; false: known none;
+  // undefined: no data, so the tab state stays unknown.
+  function tabPending(sessionID) {
+    let known = false;
+    let pending = false;
+    let members = [sessionID];
+    try {
+      const family = api.data.session.family?.(sessionID);
+      if (Array.isArray(family) && family.length) members = family;
+    } catch {}
+    for (const member of members) {
+      for (const kind of ["permission", "form"]) {
+        let items;
+        try {
+          items = api.data.session[kind]?.list?.(member);
+        } catch {
+          items = undefined;
+        }
+        if (items === undefined) continue;
+        known = true;
+        if (Array.isArray(items) && items.length) pending = true;
+      }
+    }
+    for (const owner of blockers.values()) {
+      if (root(owner) === sessionID) {
+        known = true;
+        pending = true;
+      }
+    }
+    return known ? pending : undefined;
+  }
+
+  function tabStateFor(sessionID, busyFlag) {
+    if (tabPending(sessionID) === true) return "blocked";
+    let session;
+    try {
+      session = api.data.session.get?.(sessionID) ?? sessions.get(sessionID);
+    } catch {
+      session = sessions.get(sessionID);
+    }
+    if (session?.outcome === "failed") return "blocked";
+    let status;
+    try {
+      status = api.data.session.status?.(sessionID);
+    } catch {
+      status = undefined;
+    }
+    if (busyFlag === true || status === "running" ||
+        (sessionID === selected && state === "working")) {
+      return "working";
+    }
+    if (busyFlag === false || typeof status === "string" ||
+        tabPending(sessionID) === false) {
+      return "idle";
+    }
+    return "unknown";
+  }
+
+  function tabTitleFor(sessionID) {
+    try {
+      const title = api.data.session.get?.(sessionID)?.title ??
+        sessions.get(sessionID)?.title;
+      if (typeof title === "string") return title;
+    } catch {}
+    return "";
+  }
+
+  function currentTabsSnapshot(result) {
+    const entries = rootTabEntries();
+    const tabs = entries.map((entry) => ({
+      session_id: entry.sessionID,
+      title: tabTitleFor(entry.sessionID),
+      state: tabStateFor(entry.sessionID, entry.busy),
+    }));
+    let active = entries.find((entry) => entry.active)?.sessionID ?? null;
+    if (active === null && selected) {
+      const selectedRoot = root(selected) ?? selected;
+      if (tabs.some((tab) => tab.session_id === selectedRoot)) active = selectedRoot;
+    }
+    if (active !== null && !tabs.some((tab) => tab.session_id === active)) {
+      active = null;
+    }
+    return {
+      active_session_id: active,
+      tabs,
+      ...(result ? { result } : {}),
+    };
+  }
+
+  function sendTabsReport(result) {
+    const paneId = process.env.HERDR_PANE_ID;
+    if (!paneId || !tabBindingId || tabStopped) return Promise.resolve(true);
+    const snapshot = currentTabsSnapshot(result);
+    const signature = JSON.stringify(snapshot);
+    if (!result && signature === tabLastSignature) return Promise.resolve(true);
+    tabLastSignature = signature;
+    const bindingId = tabBindingId;
+    const delivered = requestWithParams("pane.report_agent_tabs", {
+      pane_id: paneId,
+      source: SOURCE,
+      agent: AGENT,
+      instance_id: tabInstanceId,
+      binding_id: bindingId,
+      seq: ++tabSeq,
+      active_session_id: snapshot.active_session_id,
+      tabs: snapshot.tabs,
+      ...(result ? { result } : {}),
+    }, () => !tabStopped && tabBindingId === bindingId);
+    return delivered.then((ok) => {
+      if (!ok && tabLastSignature === signature) tabLastSignature = "";
+      return ok;
+    });
+  }
+
+  function syncTabs() {
+    if (tabStopped || tabUnavailable || !tabBindingId) return;
+    tabChain = tabChain.then(() => sendTabsReport(undefined)).catch(() => {});
+  }
+
+  function enqueueTabFocus(event) {
+    tabChain = tabChain.then(async () => {
+      if (tabStopped) return;
+      const sessionID = event.session_id;
+      const requestID = event.request_id;
+      let outcome = "failed";
+      try {
+        if (rootTabEntries().some((entry) => entry.sessionID === sessionID)) {
+          const tabs = tabsApi();
+          const ok = typeof tabs?.focus === "function"
+            ? tabs.focus(sessionID) === true
+            : currentTabsSnapshot().active_session_id === sessionID;
+          if (ok) {
+            for (let attempt = 0; attempt < 10; attempt++) {
+              if (currentTabsSnapshot().active_session_id === sessionID) {
+                outcome = "focused";
+                break;
+              }
+              await new Promise((resolve) => setTimeout(resolve, 50));
+              if (tabStopped) return;
+            }
+          }
+        }
+      } catch {
+        outcome = "failed";
+      }
+      await sendTabsReport({ request_id: requestID, outcome });
+    }).catch(() => {});
+  }
+
+  function scheduleTabReconnect() {
+    if (tabStopped || tabUnavailable || tabReconnectTimer) return;
+    tabConnectFailures += 1;
+    if (tabConnectFailures > 5) {
+      // A server without tab support fails every attempt; fall back to the
+      // stock integration silently instead of retrying forever.
+      tabUnavailable = true;
+      return;
+    }
+    tabReconnectTimer = setTimeout(() => {
+      tabReconnectTimer = undefined;
+      connectTabSocket();
+    }, 500);
+    tabReconnectTimer.unref?.();
+  }
+
+  function handleTabSocketMessage(message) {
+    if (tabStopped) return;
+    const bindings = message?.result?.agent_tab_bindings;
+    if (Array.isArray(bindings)) {
+      const mine = bindings.find((binding) =>
+        binding?.pane_id === process.env.HERDR_PANE_ID &&
+        typeof binding.binding_id === "string");
+      if (mine) {
+        tabBindingId = mine.binding_id;
+        tabConnectFailures = 0;
+        tabLastSignature = "";
+        syncTabs();
+      }
+      return;
+    }
+    if (message?.error) {
+      tabUnavailable = true;
+      tabBindingId = undefined;
+      tabSocket?.destroy();
+      tabSocket = undefined;
+      return;
+    }
+    const data = message?.data;
+    const focused =
+      (message?.event === "pane.agent_tab_focus_requested" && data) ||
+      (data?.type === "pane_agent_tab_focus_requested" && data);
+    if (focused &&
+        data.pane_id === process.env.HERDR_PANE_ID &&
+        data.instance_id === tabInstanceId &&
+        data.binding_id === tabBindingId) {
+      enqueueTabFocus(data);
+    }
+  }
+
+  function connectTabSocket() {
+    if (tabStopped || tabUnavailable || tabSocket) return;
+    const paneId = process.env.HERDR_PANE_ID;
+    const socketPath = process.env.HERDR_SOCKET_PATH;
+    if (!paneId || !socketPath) return;
+    const endpoint =
+      process.platform === "win32" ? `\\\\.\\pipe\\${socketPath}` : socketPath;
+    let client;
+    try {
+      client = net.createConnection(endpoint, () => {
+        if (tabStopped) {
+          client.destroy();
+          return;
+        }
+        tabSocket = client;
+        client.write(`${JSON.stringify({
+          id: `${SOURCE}:tabs-subscribe`,
+          method: "events.subscribe",
+          params: {
+            subscriptions: [{
+              type: "pane.agent_tab_focus_requested",
+              pane_id: paneId,
+              instance_id: tabInstanceId,
+            }],
+          },
+        })}\n`);
+      });
+    } catch {
+      scheduleTabReconnect();
+      return;
+    }
+    let buffer = "";
+    client.on("data", (chunk) => {
+      const text = chunk?.toString?.() ?? "";
+      if (!text) return;
+      buffer += text;
+      let newline = buffer.indexOf("\n");
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        if (line.trim()) {
+          try {
+            handleTabSocketMessage(JSON.parse(line));
+          } catch {}
+        }
+        newline = buffer.indexOf("\n");
+      }
+    });
+    const fail = () => {
+      if (tabSocket === client) tabSocket = undefined;
+      tabBindingId = undefined;
+      tabLastSignature = "";
+      scheduleTabReconnect();
+    };
+    client.on("error", fail);
+    client.on("end", fail);
+    client.on("close", fail);
+  }
+
   function syncSelection() {
     if (disposed) return;
     const id = current();
@@ -520,6 +851,7 @@ function setup(api) {
         state = api.data.session.status(id) === "running" ? "working" : "idle";
       }
     }
+    syncTabs();
     if (!id) return;
     const blockersChanged = reconcileBlockers();
     if (Date.now() < nextSelectionAt) {
@@ -590,11 +922,17 @@ function setup(api) {
 
   const unsubscribe = api.data.listen(receive);
   syncSelection();
+  connectTabSocket();
   const poll = setInterval(syncSelection, ROUTE_POLL_INTERVAL_MS);
   return () => {
     disposed = true;
+    tabStopped = true;
     generation += 1;
     clearTimeout(retryTimer);
+    clearTimeout(tabReconnectTimer);
+    tabSocket?.destroy();
+    tabSocket = undefined;
+    tabBindingId = undefined;
     clearInterval(poll);
     unsubscribe();
     sessions.clear();

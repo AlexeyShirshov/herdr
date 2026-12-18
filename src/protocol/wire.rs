@@ -1066,6 +1066,46 @@ pub struct ClientShellPane {
     pub right_click_passthrough: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientShellAgentTabState {
+    Blocked,
+    Working,
+    Idle,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientShellAgentTab {
+    pub session_id: String,
+    pub title: String,
+    pub state: ClientShellAgentTabState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientShellAgentTabOutcome {
+    Focused,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientShellAgentTabResult {
+    pub request_id: String,
+    pub outcome: ClientShellAgentTabOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientShellAgentTabs {
+    pub instance_id: String,
+    pub binding_id: String,
+    pub seq: u64,
+    pub active_session_id: Option<String>,
+    pub tabs: Vec<ClientShellAgentTab>,
+    pub result: Option<ClientShellAgentTabResult>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientShellAgent {
     pub pane_id: String,
@@ -1083,6 +1123,8 @@ pub struct ClientShellAgent {
     pub state_labels: Vec<(String, String)>,
     pub tokens: Vec<(String, String)>,
     pub focused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_tabs: Option<ClientShellAgentTabs>,
 }
 
 /// Origin-relative geometry for one pane in a rendered pane surface.

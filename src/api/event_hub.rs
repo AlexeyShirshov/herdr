@@ -7,6 +7,11 @@ pub struct EventHub {
 struct EventHubState {
     next_sequence: u64,
     events: Vec<(u64, crate::api::schema::EventEnvelope)>,
+    /// Live OpenCode tab bindings by public pane id: (instance_id, binding_id).
+    /// A binding is replaced by a newer subscription and removed when the
+    /// subscribing connection drops; it never outlives that connection.
+    agent_tab_bindings: std::collections::HashMap<String, (String, String)>,
+    next_binding: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +69,63 @@ impl EventHub {
             .filter(|(event_sequence, _)| *event_sequence > sequence)
             .cloned()
             .collect())
+    }
+
+    /// Register a fresh tab binding for a pane, replacing any previous owner.
+    pub fn bind_agent_tabs(&self, pane_id: &str, instance_id: &str) -> String {
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let Ok(mut state) = self.inner.lock() else {
+            return format!("binding-{now_nanos:x}-poisoned");
+        };
+        state.next_binding = state.next_binding.wrapping_add(1);
+        let binding_id = format!("binding-{now_nanos:x}-{}", state.next_binding);
+        state.agent_tab_bindings.insert(
+            pane_id.to_string(),
+            (instance_id.to_string(), binding_id.clone()),
+        );
+        binding_id
+    }
+
+    /// Remove a binding only if it is still the pane's current binding, so a
+    /// stale subscription cannot erase its replacement.
+    pub fn unbind_agent_tabs(&self, pane_id: &str, binding_id: &str) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        if state
+            .agent_tab_bindings
+            .get(pane_id)
+            .is_some_and(|(_, current)| current == binding_id)
+        {
+            state.agent_tab_bindings.remove(pane_id);
+        }
+    }
+
+    pub fn agent_tabs_binding_is_current(
+        &self,
+        pane_id: &str,
+        instance_id: &str,
+        binding_id: &str,
+    ) -> bool {
+        let Ok(state) = self.inner.lock() else {
+            return false;
+        };
+        state
+            .agent_tab_bindings
+            .get(pane_id)
+            .is_some_and(|(live_instance, live_binding)| {
+                live_instance == instance_id && live_binding == binding_id
+            })
+    }
+
+    pub fn current_agent_tabs_binding(&self, pane_id: &str) -> Option<(String, String)> {
+        let Ok(state) = self.inner.lock() else {
+            return None;
+        };
+        state.agent_tab_bindings.get(pane_id).cloned()
     }
 
     pub fn current_sequence(&self) -> u64 {
