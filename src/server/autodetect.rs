@@ -2,7 +2,7 @@
 //!
 //! When the user runs `herdr` with no subcommand:
 //! 1. Check if a server is already listening on the client socket
-//! 2. If no server → spawn one as a background daemon → wait for socket readiness (up to 15s)
+//! 2. If no server → spawn one as a background daemon → wait for socket readiness (up to 120s)
 //! 3. Attach as a client to the server
 
 use std::io;
@@ -17,7 +17,7 @@ use super::socket_paths::client_socket_path;
 
 /// Maximum time to wait for the server's client socket to become ready
 /// after spawning the server process.
-const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Poll interval when waiting for the server socket to appear.
 const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(50);
