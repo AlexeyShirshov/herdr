@@ -192,6 +192,7 @@ struct CollectedPanePatch {
     content_revision: u64,
     scroll_metrics: Option<crate::pane::ScrollMetrics>,
     mouse_reporting: bool,
+    mouse_shape: Option<String>,
     sgr_pixel_mouse: bool,
     alternate_screen_active: bool,
     graphics_may_have_placements: bool,
@@ -357,6 +358,7 @@ impl HeadlessServer {
                 content_revision: snapshot.content_revision,
                 scroll_metrics: snapshot.scroll_metrics,
                 mouse_reporting: snapshot.mouse_reporting,
+                mouse_shape: snapshot.mouse_shape,
                 sgr_pixel_mouse: snapshot.sgr_pixel_mouse,
                 alternate_screen_active: snapshot.alternate_screen_active,
                 graphics_may_have_placements: snapshot.graphics_may_have_placements,
@@ -387,6 +389,23 @@ impl HeadlessServer {
                 // through the complete renderer before retaining further rows.
                 if pane.alternate_screen_active != collected_pane.alternate_screen_active {
                     fallback!("alternate_screen_geometry");
+                }
+                // The retained patch cannot carry OSC 22 mouse shapes; the
+                // shape travels in the JSON shell snapshot, so a change
+                // since the client's last snapshot forces a full render.
+                let sent_mouse_shape = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|client| client.shell_snapshot.as_ref())
+                    .and_then(|snapshot| {
+                        snapshot
+                            .panes
+                            .iter()
+                            .find(|pane| pane.pane_id == collected_pane.pane_id)
+                    })
+                    .and_then(|pane| pane.mouse_shape.as_deref());
+                if sent_mouse_shape != collected_pane.mouse_shape.as_deref() {
+                    fallback!("mouse_shape");
                 }
                 if patch_intersects_hyperlinks(
                     &surface.frame,

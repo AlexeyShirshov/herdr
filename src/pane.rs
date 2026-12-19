@@ -61,6 +61,7 @@ pub(crate) struct TerminalDirtyPatchSnapshot {
     pub content_revision: u64,
     pub scroll_metrics: Option<ScrollMetrics>,
     pub mouse_reporting: bool,
+    pub mouse_shape: Option<String>,
     pub sgr_pixel_mouse: bool,
     pub alternate_screen_active: bool,
     pub graphics_may_have_placements: bool,
@@ -3482,6 +3483,10 @@ impl PaneRuntime {
         self.terminal.mouse_reporting_enabled()
     }
 
+    pub fn mouse_shape(&self) -> Option<String> {
+        self.terminal.mouse_shape()
+    }
+
     pub fn sgr_pixel_mouse_enabled(&self) -> bool {
         self.terminal.sgr_pixel_mouse_enabled()
     }
@@ -3611,6 +3616,7 @@ impl PaneRuntime {
             content_revision: revision,
             scroll_metrics: self.scroll_metrics(),
             mouse_reporting: self.mouse_reporting_enabled(),
+            mouse_shape: self.mouse_shape(),
             sgr_pixel_mouse: self.sgr_pixel_mouse_enabled(),
             alternate_screen_active: self.alternate_screen_active(),
             graphics_may_have_placements: crate::kitty_graphics::is_enabled()

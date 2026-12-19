@@ -561,6 +561,81 @@ impl AgentOscStateTracker {
     }
 }
 
+/// Tracks the latest OSC 22 mouse pointer shape requested by the pane's
+/// foreground program. Known W3C CSS cursor names and xterm/foot aliases
+/// normalize to the canonical CSS name, mirroring libghostty's
+/// `MouseShape.fromString`; unknown names are ignored and keep the previous
+/// shape. An empty payload (`OSC 22 ;`) resets to `default`.
+#[derive(Debug, Default)]
+pub(super) struct MouseShapeOscTracker {
+    collector: OscStreamCollector,
+    shape: Option<&'static str>,
+}
+
+impl MouseShapeOscTracker {
+    pub(super) fn observe(&mut self, bytes: &[u8]) {
+        let (collector, shape) = (&mut self.collector, &mut self.shape);
+        collector.observe(bytes, |body| {
+            let Some((command, payload)) = parse_agent_osc_body(body) else {
+                return;
+            };
+            if command != b"22" {
+                return;
+            }
+            if let Some(canonical) = canonical_mouse_shape(payload) {
+                *shape = Some(canonical);
+            }
+        });
+    }
+
+    /// The canonical CSS cursor name last requested via OSC 22, or `None`
+    /// when the program has never set one.
+    pub(super) fn shape(&self) -> Option<&'static str> {
+        self.shape
+    }
+}
+
+fn canonical_mouse_shape(payload: &[u8]) -> Option<&'static str> {
+    Some(match payload {
+        b"" => "default",
+        b"default" | b"left_ptr" => "default",
+        b"context-menu" => "context-menu",
+        b"help" | b"question_arrow" => "help",
+        b"pointer" | b"hand" => "pointer",
+        b"progress" | b"left_ptr_watch" => "progress",
+        b"wait" | b"watch" => "wait",
+        b"cell" => "cell",
+        b"crosshair" | b"cross" => "crosshair",
+        b"text" | b"xterm" => "text",
+        b"vertical-text" => "vertical-text",
+        b"alias" | b"dnd-link" => "alias",
+        b"copy" | b"dnd-copy" => "copy",
+        b"move" | b"dnd-move" => "move",
+        b"no-drop" | b"dnd-no-drop" => "no-drop",
+        b"not-allowed" | b"crossed_circle" => "not-allowed",
+        b"grab" | b"hand1" => "grab",
+        b"grabbing" => "grabbing",
+        b"all-scroll" | b"fleur" => "all-scroll",
+        b"col-resize" => "col-resize",
+        b"row-resize" => "row-resize",
+        b"n-resize" | b"top_side" => "n-resize",
+        b"e-resize" | b"right_side" => "e-resize",
+        b"s-resize" | b"bottom_side" => "s-resize",
+        b"w-resize" | b"left_side" => "w-resize",
+        b"ne-resize" | b"top_right_corner" => "ne-resize",
+        b"nw-resize" | b"top_left_corner" => "nw-resize",
+        b"se-resize" | b"bottom_right_corner" => "se-resize",
+        b"sw-resize" | b"bottom_left_corner" => "sw-resize",
+        b"ew-resize" => "ew-resize",
+        b"ns-resize" => "ns-resize",
+        b"nesw-resize" => "nesw-resize",
+        b"nwse-resize" => "nwse-resize",
+        b"zoom-in" => "zoom-in",
+        b"zoom-out" => "zoom-out",
+        _ => return None,
+    })
+}
+
 /// Splits an OSC body at the first `;`, returning `(command, payload)`.
 /// Returns `None` if there is no `;`.
 fn parse_agent_osc_body(body: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -1150,6 +1225,49 @@ mod tests {
         t.observe(b"\x1b]0;first\x07\x1b]9;4;3;\x07\x1b]2;second\x07");
         assert_eq!(t.latest_title(), "second");
         assert_eq!(t.latest_progress(), "4;3;");
+    }
+
+    #[test]
+    fn mouse_shape_tracker_tracks_bel_and_st_sequences() {
+        let mut tracker = MouseShapeOscTracker::default();
+        assert_eq!(tracker.shape(), None);
+
+        tracker.observe(b"text\x1b]22;pointer\x07more");
+        assert_eq!(tracker.shape(), Some("pointer"));
+
+        tracker.observe(b"\x1b]22;wait\x1b\\");
+        assert_eq!(tracker.shape(), Some("wait"));
+    }
+
+    #[test]
+    fn mouse_shape_tracker_handles_split_sequences() {
+        let mut tracker = MouseShapeOscTracker::default();
+        tracker.observe(b"\x1b]22;cross");
+        tracker.observe(b"hair\x07");
+        assert_eq!(tracker.shape(), Some("crosshair"));
+    }
+
+    #[test]
+    fn mouse_shape_tracker_normalizes_aliases_and_resets_on_empty() {
+        let mut tracker = MouseShapeOscTracker::default();
+
+        tracker.observe(b"\x1b]22;watch\x07");
+        assert_eq!(tracker.shape(), Some("wait"));
+
+        tracker.observe(b"\x1b]22;hand1\x07");
+        assert_eq!(tracker.shape(), Some("grab"));
+
+        tracker.observe(b"\x1b]22;\x07");
+        assert_eq!(tracker.shape(), Some("default"));
+    }
+
+    #[test]
+    fn mouse_shape_tracker_ignores_unknown_names_and_other_commands() {
+        let mut tracker = MouseShapeOscTracker::default();
+        tracker.observe(b"\x1b]22;pointer\x07");
+
+        tracker.observe(b"\x1b]22;sparkles\x07\x1b]0;title\x07\x1b]22\x07");
+        assert_eq!(tracker.shape(), Some("pointer"));
     }
 
     #[test]

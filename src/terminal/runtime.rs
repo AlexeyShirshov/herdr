@@ -331,6 +331,10 @@ impl TerminalRuntime {
         self.0.mouse_reporting_enabled()
     }
 
+    pub fn mouse_shape(&self) -> Option<String> {
+        self.0.mouse_shape()
+    }
+
     pub fn sgr_pixel_mouse_enabled(&self) -> bool {
         self.0.sgr_pixel_mouse_enabled()
     }

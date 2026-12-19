@@ -409,8 +409,9 @@ pub(super) fn write_terminal_restore_postlude(
             crate::terminal_theme::HOST_COLOR_SCHEME_REPORT_DISABLE_SEQUENCE.as_bytes(),
         )?;
     }
-    // Restore a visible cursor and reset DECSCUSR back to the terminal default.
-    writer.write_all(b"\x1b[?25h\x1b[0 q")?;
+    // Restore a visible cursor and reset DECSCUSR back to the terminal
+    // default; also reset any OSC 22 mouse pointer shape forwarded from a pane.
+    writer.write_all(b"\x1b[?25h\x1b[0 q\x1b]22;default\x07")?;
     writer.flush()
 }
 

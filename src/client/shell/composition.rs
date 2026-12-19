@@ -175,7 +175,10 @@ impl ClientShellState {
                     && self.navigation_target_valid(&pending.target)
             });
         if self.snapshot.is_none() || self.pane_surface.is_none() {
-            return Some(self.compose_unavailable(cols, rows).into());
+            let mut composed: crate::client::frame_output::ComposedFrame =
+                self.compose_unavailable(cols, rows).into();
+            composed.mouse_shape = Some("default".to_owned());
+            return Some(composed);
         }
         let snapshot = self.snapshot.as_deref()?;
         // Do not compose a retained surface while waiting for its matching snapshot or
@@ -277,6 +280,11 @@ impl ClientShellState {
                 pane_id: pane.pane_id.clone(),
                 popup: false,
                 mouse_reporting: pane.mouse_reporting,
+                mouse_shape: snapshot
+                    .panes
+                    .iter()
+                    .find(|snapshot_pane| snapshot_pane.pane_id == pane.pane_id)
+                    .and_then(|snapshot_pane| snapshot_pane.mouse_shape.clone()),
                 sgr_pixel_mouse: pane.sgr_pixel_mouse,
                 pixel_width: pane.pixel_width,
                 pixel_height: pane.pixel_height,
@@ -596,6 +604,7 @@ impl ClientShellState {
                     pane_id: popup.terminal_id.clone(),
                     popup: true,
                     mouse_reporting: popup.mouse_reporting,
+                    mouse_shape: None,
                     sgr_pixel_mouse: popup.sgr_pixel_mouse,
                     pixel_width: popup.pixel_width,
                     pixel_height: popup.pixel_height,
@@ -729,7 +738,12 @@ impl ClientShellState {
             self.hits.popup = None;
         }
         let graphics = self.compose_graphics(layout, &occlusion);
-        Some(crate::client::frame_output::ComposedFrame { frame, graphics })
+        let mouse_shape = self.desired_mouse_shape().to_owned();
+        Some(crate::client::frame_output::ComposedFrame {
+            frame,
+            graphics,
+            mouse_shape: Some(mouse_shape),
+        })
     }
 }
 

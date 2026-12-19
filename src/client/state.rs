@@ -72,6 +72,8 @@ pub(super) struct ClientState {
         Option<(crossterm::event::KeyCode, crossterm::event::KeyModifiers)>,
     pub(super) redraw_on_focus_gained: bool,
     pub(super) repaint_pending: bool,
+    /// Last OSC 22 mouse pointer shape emitted to the host terminal.
+    pub(super) last_mouse_shape: Option<String>,
     /// During a source-off-first handoff the currently blitted frame remains authoritative until
     /// an acknowledged target snapshot/surface pair commits.
     pub(super) presentation_frozen: bool,
@@ -136,6 +138,7 @@ impl ClientState {
             remote_image_paste_key: None,
             redraw_on_focus_gained: false,
             repaint_pending: false,
+            last_mouse_shape: None,
             presentation_frozen: false,
             deferred_local_activation: None,
             draw_host_cursor: false,
@@ -564,6 +567,7 @@ impl ClientState {
         let frame_output::ComposedFrame {
             frame: mut frame_data,
             graphics,
+            mouse_shape,
         } = frame_data.into();
         // With capture enabled, host OSC 8 can intercept Ctrl-click before plugins.
         // Keep semantic links internally and restore native links when capture is off.
@@ -585,6 +589,24 @@ impl ClientState {
             tracing::warn!(%error, "failed to present client frame");
             self.repaint_pending = true;
             return false;
+        }
+        if let Some(shape) =
+            mouse_shape.filter(|shape| self.last_mouse_shape.as_ref() != Some(shape))
+        {
+            // Canonical OSC 22 names are lowercase ASCII plus '-'; anything
+            // else is not a shape this client may put on the host wire.
+            if shape
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+            {
+                let sequence = format!("\x1b]22;{shape}\x07");
+                if writer.write_all(sequence.as_bytes()).is_err() || writer.flush().is_err() {
+                    tracing::warn!("failed to emit OSC 22 mouse shape");
+                    self.repaint_pending = true;
+                    return false;
+                }
+            }
+            self.last_mouse_shape = Some(shape);
         }
         self.blit_encoder.commit(frame_data, encoded);
         self.repaint_pending = false;

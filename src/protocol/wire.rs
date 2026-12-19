@@ -1064,6 +1064,13 @@ pub struct ClientShellPane {
     pub foreground_cwd: Option<String>,
     pub focused: bool,
     pub right_click_passthrough: bool,
+    /// Canonical CSS mouse pointer shape last requested by the pane program
+    /// via OSC 22. `None` (or absent in older snapshots) means the terminal
+    /// default. Optional JSON snapshot field; the v1 surface codec is
+    /// untouched. No `skip_serializing_if`: this struct also travels over
+    /// bincode, where skipping would misalign the stream.
+    #[serde(default)]
+    pub mouse_shape: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2896,6 +2903,7 @@ mod tests {
                 foreground_cwd: Some("/repo".into()),
                 focused: true,
                 right_click_passthrough: false,
+                mouse_shape: None,
             }],
             agents: Vec::new(),
             commands: vec![ClientShellCommand {
@@ -2910,6 +2918,28 @@ mod tests {
         let (decoded, _): (ServerMessage, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn client_shell_pane_mouse_shape_json_defaults_and_round_trips() {
+        // Older generation-1 snapshots have no mouse_shape field.
+        let legacy: ClientShellPane = serde_json::from_str(
+            r#"{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1","label":null,"cwd":null,"foreground_cwd":null,"focused":true,"right_click_passthrough":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.mouse_shape, None);
+        // Serialized as null when unset; older JSON clients ignore the
+        // unknown field entirely.
+        assert!(serde_json::to_string(&legacy)
+            .unwrap()
+            .contains(r#""mouse_shape":null"#));
+
+        let mut shaped = legacy;
+        shaped.mouse_shape = Some("pointer".into());
+        let encoded = serde_json::to_string(&shaped).unwrap();
+        assert!(encoded.contains(r#""mouse_shape":"pointer""#));
+        let decoded: ClientShellPane = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, shaped);
     }
 
     #[test]

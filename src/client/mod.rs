@@ -486,6 +486,7 @@ async fn run_client_loop(
         remote_image_paste_key: config.remote_image_paste_key,
         redraw_on_focus_gained: config.redraw_on_focus_gained,
         repaint_pending: false,
+        last_mouse_shape: None,
         presentation_frozen: false,
         deferred_local_activation: None,
         draw_host_cursor,

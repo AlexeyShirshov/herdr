@@ -5,6 +5,52 @@ const SELECTION_AUTOSCROLL_INTERVAL: std::time::Duration = std::time::Duration::
 const SELECTION_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
 impl ClientShellState {
+    /// OSC 22 pointer shape for the host terminal: the shape requested by
+    /// the pane under the pointer, falling back to the focused pane before
+    /// the first mouse event and to `default` everywhere else (chrome,
+    /// sidebar, or a pane that never set a shape).
+    pub(super) fn desired_mouse_shape(&self) -> &str {
+        self.desired_mouse_shape_at(self.last_mouse_position)
+    }
+
+    pub(super) fn desired_mouse_shape_at(&self, position: Option<(u16, u16)>) -> &str {
+        fn shape_of(hit: &PaneHit) -> &str {
+            hit.mouse_shape.as_deref().unwrap_or("default")
+        }
+        fn contains(rect: Rect, column: u16, row: u16) -> bool {
+            column >= rect.x
+                && column < rect.x.saturating_add(rect.width)
+                && row >= rect.y
+                && row < rect.y.saturating_add(rect.height)
+        }
+
+        match position {
+            Some((column, row)) => {
+                if let Some(popup) = &self.hits.popup {
+                    if contains(popup.rect, column, row) {
+                        return shape_of(popup);
+                    }
+                }
+                self.hits
+                    .panes
+                    .iter()
+                    .find(|hit| contains(hit.rect, column, row))
+                    .map_or("default", shape_of)
+            }
+            None => {
+                let focused_pane_id = self
+                    .snapshot
+                    .as_deref()
+                    .and_then(|snapshot| snapshot.focused_pane_id.as_deref());
+                self.hits
+                    .panes
+                    .iter()
+                    .find(|hit| Some(hit.pane_id.as_str()) == focused_pane_id)
+                    .map_or("default", shape_of)
+            }
+        }
+    }
+
     fn set_sidebar_width_from_column(&mut self, column: u16, outcome: &mut ClientShellInput) {
         let (min, max) = crate::config::validated_sidebar_bounds(
             self.config.sidebar_min_width,

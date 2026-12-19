@@ -184,6 +184,9 @@ pub(super) struct PaneHit {
     pub(super) pane_id: String,
     pub(super) popup: bool,
     pub(super) mouse_reporting: bool,
+    /// OSC 22 mouse pointer shape requested by this pane, from the shell
+    /// snapshot. `None` means the terminal default.
+    pub(super) mouse_shape: Option<String>,
     pub(super) sgr_pixel_mouse: bool,
     pub(super) pixel_width: u32,
     pub(super) pixel_height: u32,
@@ -970,6 +973,8 @@ pub(crate) struct ClientShellState {
     pub(super) replaying_url_click: bool,
     pub(super) selection: Option<crate::selection::Selection<String>>,
     pub(super) last_pane_click: Option<ClientPaneClick>,
+    /// Last host mouse position in cells, for OSC 22 pointer shape routing.
+    pub(super) last_mouse_position: Option<(u16, u16)>,
     pub(super) selection_autoscroll: Option<ClientSelectionAutoscroll>,
     pub(super) selection_autoscroll_deadline: Option<std::time::Instant>,
     pub(super) selection_highlight_clear_deadline: Option<std::time::Instant>,
@@ -1147,6 +1152,7 @@ impl ClientShellState {
             replaying_url_click: false,
             selection: None,
             last_pane_click: None,
+            last_mouse_position: None,
             selection_autoscroll: None,
             selection_autoscroll_deadline: None,
             selection_highlight_clear_deadline: None,

@@ -357,6 +357,7 @@ fn spaces_hide_toggle_hides_workspaces_without_agents() {
         foreground_cwd: Some("/repo".into()),
         focused: false,
         right_click_passthrough: false,
+        mouse_shape: None,
     });
     // ws_1 is focused but has no agent; ws_2/ws_4 host agents; ws_3 has none.
     for workspace_id in ["ws_2", "ws_4"] {

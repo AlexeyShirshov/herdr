@@ -35,7 +35,7 @@ use super::{
         current_transient_default_color_owner, parse_reported_cwd,
         restore_host_terminal_theme_if_needed, write_host_terminal_theme_selective,
         AgentOscStateTracker, DefaultColorEvent, DefaultColorEventTracker, DefaultColorOscTracker,
-        DefaultColorQuery, DefaultColorTrackedEvent, OscDebugTracker,
+        DefaultColorQuery, DefaultColorTrackedEvent, MouseShapeOscTracker, OscDebugTracker,
     },
     xtgettcap::{C1XtgettcapQueryTracker, C1XtgettcapResponse},
 };
@@ -215,6 +215,7 @@ pub(crate) struct GhosttyPaneCore {
     pub child_default_background_changed: bool,
     pub osc_debug_tracker: OscDebugTracker,
     pub agent_osc_state: AgentOscStateTracker,
+    pub mouse_shape_tracker: MouseShapeOscTracker,
     decscusr_tracker: DecscusrTracker,
     cursor_settle_state: CursorPositionSettleState,
     windows_powershell_prompt_cwd_reporting: bool,
@@ -447,6 +448,10 @@ impl PaneTerminal {
 
     pub fn mouse_reporting_enabled(&self) -> bool {
         self.ghostty.mouse_reporting_enabled()
+    }
+
+    pub fn mouse_shape(&self) -> Option<String> {
+        self.ghostty.mouse_shape()
     }
 
     pub fn modify_other_keys_level(&self) -> u8 {
@@ -1201,6 +1206,7 @@ impl GhosttyPaneTerminal {
                 child_default_background_changed: false,
                 osc_debug_tracker: OscDebugTracker::default(),
                 agent_osc_state: AgentOscStateTracker::default(),
+                mouse_shape_tracker: MouseShapeOscTracker::default(),
                 decscusr_tracker: DecscusrTracker::default(),
                 cursor_settle_state: CursorPositionSettleState::default(),
                 windows_powershell_prompt_cwd_reporting: false,
@@ -1404,6 +1410,7 @@ impl GhosttyPaneTerminal {
         core.c1_xtgettcap_tracker.observe(bytes);
         let c1_xtgettcap_responses = core.c1_xtgettcap_tracker.drain_pending();
         core.decscusr_tracker.observe(bytes);
+        core.mouse_shape_tracker.observe(bytes);
         let in_progress_default_color_event = core.default_color_event_tracker.in_progress_event();
         let default_color_events = core.default_color_event_tracker.drain_pending();
         let synchronized_output_before = core
@@ -1857,6 +1864,15 @@ impl GhosttyPaneTerminal {
         self.core
             .lock()
             .is_ok_and(|core| core.terminal.mouse_tracking_enabled().unwrap_or(false))
+    }
+
+    /// Canonical CSS mouse pointer shape last requested via OSC 22, or
+    /// `None` when the foreground program never set one.
+    pub fn mouse_shape(&self) -> Option<String> {
+        self.core
+            .lock()
+            .ok()
+            .and_then(|core| core.mouse_shape_tracker.shape().map(str::to_owned))
     }
 
     /// libghostty tracks only level 2; like Ghostty, level 1 behaves as if the
@@ -4225,6 +4241,24 @@ mod tests {
         assert_eq!(result.clipboard_writes, vec![b"clipboard".to_vec()]);
         assert_eq!(result.reported_cwd, None);
         assert!(result.terminal_responses.is_empty());
+    }
+
+    #[test]
+    fn process_pty_bytes_tracks_osc22_mouse_shape() {
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(80, 24, 100).unwrap();
+        let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+
+        assert_eq!(pane.mouse_shape(), None);
+
+        pane.process_pty_bytes(PaneId::from_raw(1), 0, b"\x1b]22;pointer\x07", &tx);
+        assert_eq!(pane.mouse_shape().as_deref(), Some("pointer"));
+
+        pane.process_pty_bytes(PaneId::from_raw(1), 0, b"\x1b]22;watch\x07", &tx);
+        assert_eq!(pane.mouse_shape().as_deref(), Some("wait"));
+
+        pane.process_pty_bytes(PaneId::from_raw(1), 0, b"\x1b]22;default\x07", &tx);
+        assert_eq!(pane.mouse_shape().as_deref(), Some("default"));
     }
 
     #[test]

@@ -312,7 +312,15 @@ impl ClientShellState {
                         }
                     }
                 }
-                RawInputEvent::Mouse(mouse) => self.handle_mouse(mouse, &mut outcome),
+                RawInputEvent::Mouse(mouse) => {
+                    if self.desired_mouse_shape_at(Some((mouse.column, mouse.row)))
+                        != self.desired_mouse_shape()
+                    {
+                        outcome.repaint = true;
+                    }
+                    self.last_mouse_position = Some((mouse.column, mouse.row));
+                    self.handle_mouse(mouse, &mut outcome)
+                }
                 RawInputEvent::OuterFocusGained => {
                     self.outer_focused = Some(true);
                     outcome.query_host_appearance = true;

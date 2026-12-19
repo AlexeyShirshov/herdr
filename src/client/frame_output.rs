@@ -11,12 +11,20 @@ use base64::Engine as _;
 pub(crate) struct ComposedFrame {
     pub(crate) frame: FrameData,
     pub(crate) graphics: GraphicsOutput,
+    /// OSC 22 mouse pointer shape to apply to the host terminal after this
+    /// frame, or `None` when the frame carries no shape information (direct
+    /// frame presentation) and the host shape must be left unchanged.
+    pub(crate) mouse_shape: Option<String>,
 }
 
 impl From<FrameData> for ComposedFrame {
     fn from(mut frame: FrameData) -> Self {
         let graphics = GraphicsOutput::from_bytes(std::mem::take(&mut frame.graphics));
-        Self { frame, graphics }
+        Self {
+            frame,
+            graphics,
+            mouse_shape: None,
+        }
     }
 }
 

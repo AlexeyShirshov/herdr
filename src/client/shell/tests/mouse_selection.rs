@@ -1230,3 +1230,72 @@ fn context_menu_keyboard_and_outside_click_are_client_owned() {
     assert!(outside.repaint);
     assert!(state.overlay.is_none());
 }
+
+#[test]
+fn osc22_mouse_shape_routes_by_pointer_then_focused_pane() {
+    let mut snapshot = snapshot();
+    snapshot.panes[0].mouse_shape = Some("pointer".into());
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot));
+    state.set_pane_surface(surface());
+
+    // Before any mouse event the focused pane's shape wins.
+    let composed = state.compose(106, 20).expect("pane frame");
+    assert_eq!(composed.mouse_shape.as_deref(), Some("pointer"));
+    assert_eq!(state.desired_mouse_shape(), "pointer");
+
+    // Pointer over chrome (tab bar corner) resets to the default shape.
+    state.last_mouse_position = Some((0, 0));
+    assert_eq!(state.desired_mouse_shape(), "default");
+
+    // Moving back over the pane restores its shape and requests a repaint
+    // so the composed frame emits the OSC 22 update.
+    let pane = state.hits.panes[0].clone();
+    let outcome = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: pane.rect.x,
+        row: pane.rect.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    assert!(outcome.repaint);
+    assert_eq!(state.desired_mouse_shape(), "pointer");
+
+    let composed = state.compose(106, 20).expect("pane frame");
+    assert_eq!(composed.mouse_shape.as_deref(), Some("pointer"));
+}
+
+#[test]
+fn osc22_mouse_shape_is_emitted_once_per_change_when_presenting() {
+    fn composed(mouse_shape: Option<&str>) -> crate::client::frame_output::ComposedFrame {
+        crate::client::frame_output::ComposedFrame {
+            frame: FrameData::from_ratatui_buffer_with_hyperlinks(
+                &Buffer::with_lines(["x"]),
+                None,
+                &[],
+            ),
+            graphics: crate::kitty_graphics::GraphicsOutput::from_bytes(Vec::new()),
+            mouse_shape: mouse_shape.map(str::to_owned),
+        }
+    }
+
+    let mut client = crate::client::state::ClientState::test_new();
+
+    let mut output = Vec::new();
+    assert!(client.try_present_frame_to(&mut output, composed(Some("pointer"))));
+    assert!(String::from_utf8_lossy(&output).contains("\x1b]22;pointer\x07"));
+
+    // Unchanged shape is not re-emitted.
+    let mut output = Vec::new();
+    assert!(client.try_present_frame_to(&mut output, composed(Some("pointer"))));
+    assert!(!String::from_utf8_lossy(&output).contains("\x1b]22;"));
+
+    // Returning to the default is emitted once, and a frame without shape
+    // information leaves the host shape untouched.
+    let mut output = Vec::new();
+    assert!(client.try_present_frame_to(&mut output, composed(Some("default"))));
+    assert!(String::from_utf8_lossy(&output).contains("\x1b]22;default\x07"));
+
+    let mut output = Vec::new();
+    assert!(client.try_present_frame_to(&mut output, composed(None)));
+    assert!(!String::from_utf8_lossy(&output).contains("\x1b]22;"));
+}

@@ -136,6 +136,16 @@ pub(super) fn snapshot_with_completions(
                         .pane_state(pane_id)
                 })
                 .is_some_and(|pane| pane.right_click_passthrough);
+            let mouse_shape = app
+                .parse_pane_id(&pane_id)
+                .and_then(|(workspace_index, pane_id)| {
+                    app.state.runtime_for_pane_in_workspace(
+                        &app.terminal_runtimes,
+                        workspace_index,
+                        pane_id,
+                    )
+                })
+                .and_then(|runtime| runtime.mouse_shape());
             protocol::ClientShellPane {
                 pane_id,
                 workspace_id: pane.workspace_id,
@@ -145,6 +155,7 @@ pub(super) fn snapshot_with_completions(
                 foreground_cwd: pane.foreground_cwd,
                 focused,
                 right_click_passthrough,
+                mouse_shape,
             }
         })
         .collect();
