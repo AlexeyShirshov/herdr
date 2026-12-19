@@ -425,8 +425,9 @@ pub(super) fn aggregate_tab_status(
     let mut best_rank = 0u8;
     for tab in &tabs.tabs {
         let (status, rank) = match tab.state {
-            ClientShellAgentTabState::Blocked => (AgentStatus::Blocked, 3),
-            ClientShellAgentTabState::Working => (AgentStatus::Working, 2),
+            ClientShellAgentTabState::Blocked => (AgentStatus::Blocked, 4),
+            ClientShellAgentTabState::Working => (AgentStatus::Working, 3),
+            ClientShellAgentTabState::Done => (AgentStatus::Done, 2),
             ClientShellAgentTabState::Idle => (AgentStatus::Idle, 1),
             ClientShellAgentTabState::Unknown => continue,
         };
@@ -443,6 +444,7 @@ fn tab_status_glyph(state: crate::protocol::ClientShellAgentTabState) -> char {
     match state {
         ClientShellAgentTabState::Blocked => '◐',
         ClientShellAgentTabState::Working => '●',
+        ClientShellAgentTabState::Done => '●',
         ClientShellAgentTabState::Idle => '○',
         ClientShellAgentTabState::Unknown => '–',
     }
@@ -662,6 +664,9 @@ pub(super) fn render_agent_row(
                 crate::protocol::ClientShellAgentTabState::Idle => {
                     crate::api::schema::AgentStatus::Idle
                 }
+                crate::protocol::ClientShellAgentTabState::Done => {
+                    crate::api::schema::AgentStatus::Done
+                }
                 crate::protocol::ClientShellAgentTabState::Unknown => row.status,
             },
             palette,
@@ -756,8 +761,20 @@ mod tests {
             aggregate_tab_status(&tabs(&[Idle, Idle])),
             Some(AgentStatus::Idle)
         );
-        // Done has no client-side tab state; it arrives as Unknown and
-        // never raises the aggregate, so unknown-only stays None.
+        // Done (unread completion) outranks Idle but never Working or
+        // Blocked; unknown-only still aggregates to None.
+        assert_eq!(
+            aggregate_tab_status(&tabs(&[Done, Idle])),
+            Some(AgentStatus::Done)
+        );
+        assert_eq!(
+            aggregate_tab_status(&tabs(&[Done, Working])),
+            Some(AgentStatus::Working)
+        );
+        assert_eq!(
+            aggregate_tab_status(&tabs(&[Done, Blocked])),
+            Some(AgentStatus::Blocked)
+        );
         assert_eq!(aggregate_tab_status(&tabs(&[Unknown, Unknown])), None);
     }
 

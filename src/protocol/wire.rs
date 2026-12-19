@@ -1072,6 +1072,10 @@ pub enum ClientShellAgentTabState {
     Blocked,
     Working,
     Idle,
+    // Fork-private tab snapshot extension (unread completion). Placed
+    // before Unknown because serde requires #[serde(other)] last;
+    // Blocked/Working/Idle indices are unchanged.
+    Done,
     #[serde(other)]
     Unknown,
 }

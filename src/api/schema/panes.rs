@@ -405,6 +405,10 @@ pub enum AgentTabState {
     Blocked,
     Working,
     Idle,
+    // Fork-private tab snapshot extension (unread completion). Placed
+    // before Unknown because serde requires #[serde(other)] last;
+    // Blocked/Working/Idle indices are unchanged.
+    Done,
     #[default]
     #[serde(other)]
     Unknown,

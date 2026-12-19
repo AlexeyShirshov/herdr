@@ -478,6 +478,86 @@ function setup(api) {
     return route.type === "session" ? root(route.sessionID) : undefined;
   }
 
+  // Descendant sessions can outlive the root turn (detached/background
+  // subagents) and may be missing from family(); the sessions seen via
+  // session.created events carry parentID links, so union both sources.
+  function descendantIDs(sessionID) {
+    const parentOf = (id) => {
+      try {
+        return sessions.get(id)?.parentID ?? api.data.session.get?.(id)?.parentID;
+      } catch {
+        return undefined;
+      }
+    };
+    const out = [];
+    for (const id of sessions.keys()) {
+      if (id === sessionID) continue;
+      let current = id;
+      const seen = new Set();
+      while (typeof current === "string" && !seen.has(current)) {
+        seen.add(current);
+        const parent = parentOf(current);
+        if (parent === sessionID) {
+          out.push(id);
+          break;
+        }
+        if (!parent) break;
+        current = parent;
+      }
+    }
+    return out;
+  }
+
+  // The data cache reports a busy session as the string "running" in
+  // some builds and as a status object ({type:"busy"|"retry"}) in
+  // others; accept every busy shape.
+  function sessionBusy(sessionID) {
+    try {
+      const status = api.data.session.status?.(sessionID);
+      return status === "running" || status === "busy" ||
+        status?.type === "running" || status?.type === "busy" || status?.type === "retry";
+    } catch {
+      return false;
+    }
+  }
+
+  // A root session waiting on a subagent looks idle itself while a
+  // descendant runs. Poll family/descendant statuses on the existing
+  // refresh ticks instead of subscribing per descendant.
+  function familyBusy(sessionID) {
+    let members = [sessionID];
+    try {
+      const family = api.data.session.family?.(sessionID);
+      if (Array.isArray(family) && family.length) members = family;
+    } catch {}
+    for (const member of new Set([sessionID, ...members, ...descendantIDs(sessionID)])) {
+      if (sessionBusy(member)) return true;
+    }
+    return familyHasRunningJob(sessionID);
+  }
+
+  // The native footer counts a subagent active while it owns running jobs
+  // even when every descendant session itself reports idle (an idle
+  // intermediate session waiting on a nested subagent). api.data.job.list
+  // is keyed by the owning session in the tree, so one running subagent
+  // job anywhere below the root means the family is still working.
+  function familyHasRunningJob(sessionID) {
+    try {
+      const jobs = api.data.job?.list?.(sessionID);
+      if (!Array.isArray(jobs)) return false;
+      return jobs.some((job) =>
+        job?.kind === "subagent" && (job.status === undefined || job.status === "running"));
+    } catch {
+      return false;
+    }
+  }
+
+  function selectedState() {
+    if (blockers.size || state === "blocked") return "blocked";
+    if (state === "working" || (selected && familyBusy(selected))) return "working";
+    return "idle";
+  }
+
   // Selection and lifecycle use one queue. Recheck attribution at dispatch,
   // not just when receiving the event, and reject A -> B -> A stale work too.
   function enqueue(value) {
@@ -504,7 +584,7 @@ function setup(api) {
   }
 
   function publish() {
-    enqueue(blockers.size ? "blocked" : state);
+    enqueue(selectedState());
   }
 
   function changeBlocker(id, kind, requestID, present) {
@@ -585,6 +665,7 @@ function setup(api) {
         sessionID: id,
         active: entry?.active === true,
         busy: typeof entry?.busy === "boolean" ? entry.busy : undefined,
+        unread: typeof entry?.unread === "string" ? entry.unread : undefined,
       });
     }
     return out;
@@ -622,7 +703,7 @@ function setup(api) {
     return known ? pending : undefined;
   }
 
-  function tabStateFor(sessionID, busyFlag) {
+  function tabStateFor(sessionID, busyFlag, unread) {
     if (tabPending(sessionID) === true) return "blocked";
     let session;
     try {
@@ -637,10 +718,14 @@ function setup(api) {
     } catch {
       status = undefined;
     }
-    if (busyFlag === true || status === "running" ||
+    if (busyFlag === true || sessionBusy(sessionID) || familyBusy(sessionID) ||
         (sessionID === selected && state === "working")) {
       return "working";
     }
+    // Unread completion on a tab that is not selected (the native tab bar
+    // clears it on view): "activity" finished ok, "error" finished failed.
+    if (unread === "error") return "blocked";
+    if (unread === "activity") return "done";
     if (busyFlag === false || typeof status === "string" ||
         tabPending(sessionID) === false) {
       return "idle";
@@ -662,7 +747,7 @@ function setup(api) {
     const tabs = entries.map((entry) => ({
       session_id: entry.sessionID,
       title: tabTitleFor(entry.sessionID),
-      state: tabStateFor(entry.sessionID, entry.busy),
+      state: tabStateFor(entry.sessionID, entry.busy, entry.unread),
     }));
     let active = entries.find((entry) => entry.active)?.sessionID ?? null;
     if (active === null && selected) {
@@ -859,7 +944,7 @@ function setup(api) {
       blockers.clear();
       blockerChanges.clear();
       if (id) {
-        state = api.data.session.status(id) === "running" ? "working" : "idle";
+        state = sessionBusy(id) ? "working" : "idle";
       }
     }
     syncTabs();

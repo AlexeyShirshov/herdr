@@ -302,14 +302,15 @@ function v2Api() {
   const listeners = new Set<(event: unknown) => void>();
   const permissions = new Map<string, Array<{ id: string }> | undefined>();
   const forms = new Map<string, Array<{ id: string }> | undefined>();
+  const statuses = new Map<string, unknown>();
   return {
     api: {
       ui: { router: { current: () => route } },
       data: {
         session: {
           get: (id: string) => sessions.get(id),
-          family: () => [...sessions.keys()],
-          status: () => "idle",
+          family: () => [...sessions.keys()].filter((id) => id !== "grandchild"),
+          status: (id: string) => statuses.get(id) ?? "idle",
           permission: { list: (id: string) => permissions.get(id) },
           form: { list: (id: string) => forms.get(id) },
         },
@@ -328,6 +329,7 @@ function v2Api() {
     sessions,
     permissions,
     forms,
+    statuses,
   };
 }
 
@@ -655,6 +657,68 @@ test("V2 aggregates root and child blockers and ignores other roots and child co
   expect(states().slice(-2)).toEqual(["working", "idle"]);
 });
 
+test("V2 reports working while a descendant runs and blocked wins over it", async () => {
+  const plugin = await loadPlugin();
+  const tui = v2Api();
+  tui.statuses.set("child", { type: "busy" });
+  const dispose = await plugin.setup(tui.api);
+  activeDisposers.push(dispose);
+  await waitFor(() => states().at(-1) === "working");
+
+  tui.statuses.set("child", "idle");
+  await waitFor(() => states().at(-1) === "idle");
+
+  // Root turn finished; a detached grandchild (absent from family())
+  // keeps the root working through the sessions parentID chain.
+  tui.emit("session.execution.succeeded", { sessionID: "a" });
+  tui.sessions.set("grandchild", { id: "grandchild", parentID: "child" });
+  tui.emit("session.created", { sessionID: "grandchild", parentID: "child" });
+  tui.statuses.set("grandchild", { type: "busy" });
+  await waitFor(() => states().at(-1) === "working");
+
+  tui.emit("permission.asked", { sessionID: "a", id: "perm-a" });
+  await waitFor(() => states().at(-1) === "blocked");
+  tui.emit("permission.replied", { sessionID: "a", requestID: "perm-a" });
+  await waitFor(() => states().at(-1) === "working");
+
+  tui.statuses.set("grandchild", { type: "idle" });
+  await waitFor(() => states().at(-1) === "idle");
+  dispose();
+});
+
+test("V2 tab state is working while a descendant runs", async () => {
+  grantTabBinding = true;
+  const plugin = await loadPlugin();
+  const tui = v2TabsApi();
+  tui.statuses.set("a", "idle");
+  tui.statuses.set("child", { type: "busy" });
+  tui.setTabs([
+    { sessionID: "a", active: true, busy: false },
+    { sessionID: "b", active: false, busy: false },
+  ]);
+  const dispose = await plugin.setup(tui.api);
+  activeDisposers.push(dispose);
+  const tabAState = () => tabReportParams(tabReports().at(-1)).tabs?.[0]?.state;
+  await waitFor(() => tabAState() === "working");
+
+  tui.statuses.set("child", "idle");
+  await waitFor(() => tabAState() === "idle");
+
+  // Root turn finished; the detached grandchild (not in family())
+  // still keeps the tab working via the sessions parentID chain.
+  tui.emit("session.execution.succeeded", { sessionID: "a" });
+  tui.sessions.set("grandchild", { id: "grandchild", parentID: "child", title: "Grandkid" });
+  tui.emit("session.created", { sessionID: "grandchild", parentID: "child" });
+  tui.statuses.set("grandchild", { type: "busy" });
+  await waitFor(() => tabAState() === "working");
+
+  tui.permissions.set("a", [{ id: "perm-a" }]);
+  await waitFor(() => tabAState() === "blocked");
+  tui.permissions.set("a", []);
+  await waitFor(() => tabAState() === "working");
+  dispose();
+});
+
 test("V2 discards queued reports after selection changes and stops on disposal", async () => {
   const plugin = await loadPlugin();
   const tui = v2Api();
@@ -778,7 +842,8 @@ function v2TabsApi() {
   const listeners = new Set<(event: unknown) => void>();
   const permissions = new Map<string, Array<{ id: string }> | undefined>();
   const forms = new Map<string, Array<{ id: string }> | undefined>();
-  const statuses = new Map<string, string>([["a", "running"], ["b", "idle"]]);
+  const statuses = new Map<string, unknown>([["a", "running"], ["b", "idle"]]);
+  const jobs = new Map<string, unknown[]>();
   const focusCalls: string[] = [];
   return {
     api: {
@@ -808,12 +873,20 @@ function v2TabsApi() {
           listeners.add(handler);
           return () => listeners.delete(handler);
         },
+        job: {
+          list: (id: string) => jobs.get(id) ?? [],
+        },
       },
     },
     focusCalls,
     sessions,
     permissions,
     forms,
+    statuses,
+    jobs,
+    emit(type: string, data?: object) {
+      for (const listener of listeners) listener({ details: { type, data } });
+    },
     setTabs(next: typeof tabs) { tabs = next; },
     pushSubscription(message: unknown) {
       subscriptionClients.at(-1)?.pushData(`${JSON.stringify(message)}\n`);
@@ -858,6 +931,53 @@ test("V2 reports all root tabs with titles, states, and the active session", asy
   expect(params.binding_id).toBe("test-binding");
   expect(typeof params.seq).toBe("number");
   expect(params.pane_id).toBe("test:p1");
+  dispose();
+});
+
+test("V2 counts a running subagent job as working and unread completion as done", async () => {
+  grantTabBinding = true;
+  const plugin = await loadPlugin();
+  const tui = v2TabsApi();
+  // Screenshot case: root and its child session both report idle, but a
+  // subagent job is still running under the root (native footer shows
+  // "1 subagent"); the other tab finished with an unread completion.
+  tui.statuses.set("a", "idle");
+  tui.jobs.set("a", [{
+    kind: "subagent", status: "running", sessionID: "a",
+    childSessionID: "child", agent: "pdca-orchestrator", description: "work",
+  }]);
+  tui.setTabs([
+    { sessionID: "a", active: true },
+    { sessionID: "b", active: false, unread: "activity" },
+  ]);
+  const dispose = await plugin.setup(tui.api);
+  activeDisposers.push(dispose);
+  await waitFor(() => tabReports().length > 0);
+  let params = tabReportParams(tabReports().at(-1));
+  expect(params.tabs).toEqual([
+    { session_id: "a", title: "Alpha", state: "working" },
+    { session_id: "b", title: "Beta", state: "done" },
+  ]);
+
+  // Job completed: no longer working; unread error surfaces as blocked.
+  tui.jobs.set("a", [{
+    kind: "subagent", status: "completed", sessionID: "a",
+    childSessionID: "child", agent: "pdca-orchestrator", description: "work",
+  }]);
+  tui.setTabs([
+    { sessionID: "a", active: true },
+    { sessionID: "b", active: false, unread: "error" },
+  ]);
+  await waitFor(() => {
+    const latest = tabReportParams(tabReports().at(-1));
+    return Array.isArray(latest.tabs) &&
+      (latest.tabs as Array<{ state: string }>).some((tab) => tab.state === "blocked");
+  });
+  params = tabReportParams(tabReports().at(-1));
+  expect(params.tabs).toEqual([
+    { session_id: "a", title: "Alpha", state: "idle" },
+    { session_id: "b", title: "Beta", state: "blocked" },
+  ]);
   dispose();
 });
 

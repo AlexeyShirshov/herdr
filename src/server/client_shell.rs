@@ -193,6 +193,9 @@ pub(super) fn snapshot_with_completions(
                                 crate::api::schema::AgentTabState::Unknown => {
                                     protocol::ClientShellAgentTabState::Unknown
                                 }
+                                crate::api::schema::AgentTabState::Done => {
+                                    protocol::ClientShellAgentTabState::Done
+                                }
                             },
                         })
                         .collect(),
