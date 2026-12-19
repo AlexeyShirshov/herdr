@@ -254,7 +254,31 @@ test("stops route polling when the TUI plugin is disposed", async () => {
 
   await new Promise((resolve) => setTimeout(resolve, 125));
 
-  expect(requests).toHaveLength(0);
+  // The only request a disposed plugin may still make is the authority
+  // clear below; route polling must not resume afterwards.
+  expect(requests.filter((request) =>
+    isRecord(request) && request.method !== "pane.clear_agent_authority"
+  )).toHaveLength(0);
+});
+
+test("clears agent authority when the TUI plugin is disposed", async () => {
+  const plugin = await loadPlugin();
+  const tui = fakeApi();
+  tui.addSession({ id: "session-a" });
+  tui.select("session-a");
+  await plugin.tui(tui.api);
+  await flushReports();
+
+  const clears = () => requests.filter((request) =>
+    isRecord(request) && request.method === "pane.clear_agent_authority"
+  );
+  expect(clears()).toHaveLength(0);
+  tui.dispose();
+  await waitFor(() => clears().length > 0);
+  const params = requestParam(clears().at(-1), "pane_id") ? (clears().at(-1) as { params: Record<string, unknown> }).params : {};
+  expect(params.pane_id).toBe("test:p1");
+  expect(params.source).toBe("herdr:opencode");
+  expect(typeof params.seq).toBe("number");
 });
 
 function requestParam(request: unknown, name: string): unknown {
@@ -652,7 +676,11 @@ test("V2 discards queued reports after selection changes and stops on disposal",
   expect(tui.listeners.size).toBe(0);
   tui.select("a");
   await new Promise((resolve) => setTimeout(resolve, 250));
-  expect(requests).toHaveLength(0);
+  // Only the disposal-time authority clear may be written; no queued or
+  // post-disposal state report may follow it.
+  expect(requests.filter((request) =>
+    isRecord(request) && request.method !== "pane.clear_agent_authority"
+  )).toHaveLength(0);
 });
 
 test("V2 reconciles late blocker hydration without reviving an already-replied request", async () => {
@@ -692,7 +720,11 @@ test("V2 never writes a delayed connection after disposal or a session switch", 
     holdConnections = false;
     for (const connect of connections.splice(0)) connect();
     await flushReports();
-    expect(requests).toHaveLength(0);
+    // Delayed state reports are discarded; a disposal may still write its
+    // authority clear once the held connections are released.
+    expect(requests.filter((request) =>
+      isRecord(request) && request.method !== "pane.clear_agent_authority"
+    )).toHaveLength(0);
     dispose();
   }
 });
@@ -907,6 +939,27 @@ test("V2 falls back to the selected root session when ui.tabs is unavailable", a
   expect(params.active_session_id).toBe("a");
   expect(params.tabs).toEqual([{ session_id: "a", title: "", state: "idle" }]);
   dispose();
+});
+
+test("V2 sends an empty tabs snapshot when the plugin is disposed", async () => {
+  grantTabBinding = true;
+  const plugin = await loadPlugin();
+  const tui = v2TabsApi();
+  const dispose = await plugin.setup(tui.api);
+  activeDisposers.push(dispose);
+  await waitFor(() => tabReports().length > 0);
+  expect(tabReportParams(tabReports().at(-1)).tabs).toHaveLength(2);
+
+  dispose();
+  await waitFor(() => tabReports().some((report) => {
+    const params = tabReportParams(report);
+    return Array.isArray(params.tabs) && params.tabs.length === 0;
+  }));
+  const cleared = tabReportParams(tabReports().at(-1));
+  expect(cleared.tabs).toEqual([]);
+  expect(cleared.active_session_id).toBeNull();
+  expect(cleared.binding_id).toBe("test-binding");
+  expect(cleared.pane_id).toBe("test:p1");
 });
 
 test("V2 resends a fresh full snapshot after the subscription reconnects", async () => {

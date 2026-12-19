@@ -11,6 +11,9 @@ struct EventHubState {
     /// A binding is replaced by a newer subscription and removed when the
     /// subscribing connection drops; it never outlives that connection.
     agent_tab_bindings: std::collections::HashMap<String, (String, String)>,
+    /// Panes whose binding was removed by `unbind_agent_tabs`, drained by the
+    /// server loop to evict their stored tab snapshots.
+    disconnected_agent_tab_panes: Vec<String>,
     next_binding: u64,
 }
 
@@ -101,7 +104,19 @@ impl EventHub {
             .is_some_and(|(_, current)| current == binding_id)
         {
             state.agent_tab_bindings.remove(pane_id);
+            state
+                .disconnected_agent_tab_panes
+                .push(pane_id.to_string());
         }
+    }
+
+    /// Drain panes whose tab binding was removed since the last drain, so the
+    /// server loop can evict their stored snapshots and repaint clients.
+    pub fn take_disconnected_agent_tab_panes(&self) -> Vec<String> {
+        let Ok(mut state) = self.inner.lock() else {
+            return Vec::new();
+        };
+        std::mem::take(&mut state.disconnected_agent_tab_panes)
     }
 
     pub fn agent_tabs_binding_is_current(

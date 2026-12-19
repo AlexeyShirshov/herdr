@@ -479,6 +479,11 @@ impl HeadlessServer {
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.metadata_expiry");
             }
+            if self.app.expire_disconnected_agent_tabs() {
+                needs_render = true;
+                needs_full_render = true;
+                crate::render_prof::event("full_render_cause.agent_tabs_disconnect");
+            }
 
             // 3. Drain API requests.
             if self.drain_api_requests_with_shutdown_check() {

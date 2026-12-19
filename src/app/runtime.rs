@@ -44,6 +44,19 @@ impl App {
         self.agent_metadata_deadline = self.state.next_agent_metadata_expiry();
     }
 
+    /// Evict stored OpenCode tab snapshots whose reporting binding dropped
+    /// (the integration session ended), so stale child rows cannot outlive
+    /// the TUI that reported them. A reconnected instance re-reports a fresh
+    /// snapshot under its new binding. Returns true when a snapshot was
+    /// removed and clients must repaint.
+    pub(crate) fn expire_disconnected_agent_tabs(&mut self) -> bool {
+        let mut changed = false;
+        for pane_id in self.event_hub.take_disconnected_agent_tab_panes() {
+            changed |= self.state.agent_tabs.remove(&pane_id).is_some();
+        }
+        changed
+    }
+
     pub(crate) fn expire_due_metadata(&mut self, now: Instant) -> bool {
         let Some(deadline) = self
             .agent_metadata_deadline
@@ -228,6 +241,53 @@ mod tests {
 
         assert!(!app.can_render_now(foreground_echo));
         assert!(app.can_present_now(foreground_echo));
+    }
+
+    #[test]
+    fn disconnected_agent_tabs_snapshot_is_evicted_live_one_survives() {
+        let (mut app, _) = test_app_with_pane();
+        let snapshot = |instance: &str, binding: &str| crate::app::state::AgentTabsSnapshot {
+            instance_id: instance.to_string(),
+            binding_id: binding.to_string(),
+            seq: 1,
+            active_session_id: Some("sess-a".to_string()),
+            tabs: vec![
+                crate::api::schema::AgentTabReport {
+                    session_id: "sess-a".to_string(),
+                    title: "Alpha".to_string(),
+                    state: crate::api::schema::AgentTabState::Idle,
+                },
+                crate::api::schema::AgentTabReport {
+                    session_id: "sess-b".to_string(),
+                    title: "Beta".to_string(),
+                    state: crate::api::schema::AgentTabState::Idle,
+                },
+            ],
+            result: None,
+        };
+        let dead_binding = app.event_hub.bind_agent_tabs("w1:p1", "inst-dead");
+        let live_binding = app.event_hub.bind_agent_tabs("w1:p2", "inst-live");
+        app.state
+            .agent_tabs
+            .insert("w1:p1".to_string(), snapshot("inst-dead", &dead_binding));
+        app.state
+            .agent_tabs
+            .insert("w1:p2".to_string(), snapshot("inst-live", &live_binding));
+
+        // No disconnect yet: nothing to evict.
+        assert!(!app.expire_disconnected_agent_tabs());
+        assert_eq!(app.state.agent_tabs.len(), 2);
+
+        // The dead pane's integration session drops its subscription; a
+        // stale subscription for the live pane must not evict anything.
+        app.event_hub.unbind_agent_tabs("w1:p1", &dead_binding);
+        app.event_hub.unbind_agent_tabs("w1:p2", "stale-binding");
+        assert!(app.expire_disconnected_agent_tabs());
+        assert!(!app.state.agent_tabs.contains_key("w1:p1"));
+        assert!(app.state.agent_tabs.contains_key("w1:p2"));
+
+        // Drained: a second pass changes nothing.
+        assert!(!app.expire_disconnected_agent_tabs());
     }
 
     #[test]

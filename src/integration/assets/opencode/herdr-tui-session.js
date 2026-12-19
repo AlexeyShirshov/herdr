@@ -410,6 +410,17 @@ async function tui(api) {
   }
   const poll = setInterval(syncSelection, ROUTE_POLL_INTERVAL_MS);
   api.lifecycle.onDispose(() => {
+    // The integration session is ending: release the pane's agent authority
+    // so the Agents row (and its tokens) leave with this TUI instead of
+    // lingering until the process probe notices the shell alone again.
+    const paneId = process.env.HERDR_PANE_ID;
+    if (paneId) {
+      void requestWithParams("pane.clear_agent_authority", {
+        pane_id: paneId,
+        source: SOURCE,
+        seq: ++sequence,
+      }, () => true);
+    }
     disposed = true;
     context?.controller?.abort();
     clearInterval(poll);
@@ -925,7 +936,33 @@ function setup(api) {
   connectTabSocket();
   const poll = setInterval(syncSelection, ROUTE_POLL_INTERVAL_MS);
   return () => {
+    if (disposed) return;
     disposed = true;
+    // The integration session is ending: empty the tab snapshot and release
+    // agent authority while the binding is still current, so neither the
+    // child rows nor the agent row linger after this TUI is gone. A fresh
+    // instance re-reports both on setup; the server rejects reports from a
+    // superseded binding or with a stale sequence.
+    const paneId = process.env.HERDR_PANE_ID;
+    if (paneId && tabBindingId) {
+      void requestWithParams("pane.report_agent_tabs", {
+        pane_id: paneId,
+        source: SOURCE,
+        agent: AGENT,
+        instance_id: tabInstanceId,
+        binding_id: tabBindingId,
+        seq: ++tabSeq,
+        active_session_id: null,
+        tabs: [],
+      }, () => true);
+    }
+    if (paneId) {
+      void requestWithParams("pane.clear_agent_authority", {
+        pane_id: paneId,
+        source: SOURCE,
+        seq: ++sequence,
+      }, () => true);
+    }
     tabStopped = true;
     generation += 1;
     clearTimeout(retryTimer);
