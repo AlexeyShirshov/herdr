@@ -200,6 +200,26 @@ fn status_dot(status: crate::api::schema::AgentStatus) -> &'static str {
     status_icon(status, crate::config::StatusIndicatorStyle::Dots)
 }
 
+/// Working pulse phases (variant C): empty → half → full, blue.
+pub(super) fn working_pulse_glyph(phase: usize) -> &'static str {
+    match phase % 3 {
+        0 => "○",
+        1 => "◐",
+        _ => "●",
+    }
+}
+
+pub(super) fn status_icon_at(
+    status: crate::api::schema::AgentStatus,
+    style: crate::config::StatusIndicatorStyle,
+    working_phase: usize,
+) -> &'static str {
+    if status == crate::api::schema::AgentStatus::Working {
+        return working_pulse_glyph(working_phase);
+    }
+    status_icon(status, style)
+}
+
 fn status_priority(status: crate::api::schema::AgentStatus) -> u8 {
     use crate::api::schema::AgentStatus;
     match status {
@@ -228,7 +248,7 @@ fn status_color(
 ) -> ratatui::style::Color {
     use crate::api::schema::AgentStatus;
     match status {
-        AgentStatus::Working => palette.yellow,
+        AgentStatus::Working => palette.blue,
         AgentStatus::Blocked => palette.red,
         AgentStatus::Done => palette.teal,
         AgentStatus::Idle => palette.green,

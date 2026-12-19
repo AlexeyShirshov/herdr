@@ -28,6 +28,8 @@ pub(super) struct ClientChromePreferences {
     pub(super) collapsed_groups: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) remote_collapsed_groups: Vec<ClientRemoteCollapsedGroups>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) hide_inactive_workspaces: Option<bool>,
 }
 
 pub(super) fn path_for_local_endpoint(socket_path: &Path) -> PathBuf {
@@ -120,6 +122,41 @@ mod tests {
 
         assert_eq!(preferences.collapsed_groups, ["/repo"]);
         assert!(preferences.remote_collapsed_groups.is_empty());
+        assert_eq!(preferences.hide_inactive_workspaces, None);
+    }
+
+    #[test]
+    fn hide_inactive_workspaces_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "herdr-shell-hide-inactive-preferences-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        store(
+            &path,
+            ClientChromePreferences {
+                hide_inactive_workspaces: Some(true),
+                ..ClientChromePreferences::default()
+            },
+        )
+        .expect("store hide inactive");
+        assert_eq!(
+            load(&path).and_then(|saved| saved.hide_inactive_workspaces),
+            Some(true)
+        );
+        store(
+            &path,
+            ClientChromePreferences {
+                hide_inactive_workspaces: Some(false),
+                ..ClientChromePreferences::default()
+            },
+        )
+        .expect("store hide inactive off");
+        assert_eq!(
+            load(&path).and_then(|saved| saved.hide_inactive_workspaces),
+            Some(false)
+        );
+        std::fs::remove_file(path).expect("remove preferences");
     }
 
     #[test]

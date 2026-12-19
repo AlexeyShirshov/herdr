@@ -249,6 +249,7 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) reveal_navigation_workspace: &'a mut bool,
     pub(super) hide_inactive_workspaces: bool,
     pub(super) navigate_agent_target: Option<&'a super::state::AgentNavigationTarget>,
+    pub(super) working_phase: usize,
     pub(super) dragged_workspace_id: Option<&'a str>,
     pub(super) workspace_drop_indicator_row: Option<u16>,
 }

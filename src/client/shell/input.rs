@@ -964,6 +964,7 @@ impl ClientShellState {
             &self.agent_tabs_collapsed,
             true,
             None,
+            0,
         )
         .into_iter()
         .enumerate()

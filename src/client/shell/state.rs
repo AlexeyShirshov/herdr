@@ -4,6 +4,10 @@ pub(super) const MIN_TAB_WIDTH: u16 = 8;
 pub(super) const NEW_TAB_WIDTH: u16 = 3;
 pub(super) const WORKSPACE_HEADER_ROWS: u16 = 2;
 const ENDPOINT_ERROR_TIMEOUT_SECS: u64 = 5;
+/// Single authoritative working-pulse step: every working glyph
+/// (parent agent, tab children, workspace/tab rollups, endpoint rows)
+/// advances one phase per step, derived only from elapsed time.
+pub(super) const WORKING_PULSE_STEP_MS: u128 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientShellKeybindingSource {
@@ -926,6 +930,8 @@ pub(crate) struct ClientShellState {
     /// Spaces header eye toggle: when true only the active workspace is
     /// shown. In-memory only (not persisted); resets with the client.
     pub(super) hide_inactive_workspaces: bool,
+    pub(super) started_at: std::time::Instant,
+    pub(super) working_pulse_phase: usize,
     pub(super) agent_scroll: usize,
     pub(super) pending_agent_reveal: Option<(ClientEndpointId, String)>,
     pub(super) tab_scroll: usize,
@@ -1106,7 +1112,9 @@ impl ClientShellState {
             next_agent_tab_focus_id: 1,
             agent_tab_focus_ready: None,
             workspace_scroll: 0,
-            hide_inactive_workspaces: false,
+            hide_inactive_workspaces: preferences.hide_inactive_workspaces.unwrap_or(false),
+            started_at: std::time::Instant::now(),
+            working_pulse_phase: 0,
             agent_scroll: 0,
             pending_agent_reveal: None,
             tab_scroll: 0,
@@ -2088,6 +2096,36 @@ impl ClientShellState {
         });
         self.copy_feedback_deadline = Some(now + std::time::Duration::from_secs(2));
         true
+    }
+
+    fn has_working_status(&self) -> bool {
+        use crate::api::schema::AgentStatus;
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return false;
+        };
+        snapshot.workspaces.iter().any(|w| w.agent_status == AgentStatus::Working)
+            || snapshot.tabs.iter().any(|t| t.agent_status == AgentStatus::Working)
+            || snapshot.agents.iter().any(|agent| {
+                agent.agent_status == AgentStatus::Working
+                    || agent.agent_tabs.as_ref().is_some_and(|tabs| {
+                        tabs.tabs
+                            .iter()
+                            .any(|tab| tab.state == crate::protocol::ClientShellAgentTabState::Working)
+                    })
+            })
+    }
+
+    /// Advances the blue working-pulse phase every WORKING_PULSE_STEP_MS
+    /// while any working status is visible; returns true when a working
+    /// glyph must repaint. The stored phase always tracks elapsed time
+    /// and never resets on idle, so a working status flickering around
+    /// the boundary cannot make glyphs alternate faster than the step.
+    pub(crate) fn tick_working_pulse(&mut self, now: std::time::Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let phase = (elapsed.as_millis() / WORKING_PULSE_STEP_MS % 3) as usize;
+        let changed = phase != self.working_pulse_phase;
+        self.working_pulse_phase = phase;
+        changed && self.has_working_status()
     }
 
     pub(crate) fn tick_copy_feedback(&mut self, now: std::time::Instant) -> bool {

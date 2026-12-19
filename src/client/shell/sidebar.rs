@@ -269,11 +269,12 @@ pub(crate) fn render_sidebar(
 
     let entries = workspace_entries(snapshot, state.collapsed_groups);
     let entries = if state.hide_inactive_workspaces {
-        // Active means hosting at least one agent pane; the focused
-        // workspace (active_workspace_index) always stays visible so
-        // the user can see where they are. With no agents anywhere this
-        // degenerates to showing only the focused workspace.
-        let active = active_workspace_index(snapshot, state);
+        // Active means hosting at least one agent pane. There is no
+        // focused-workspace exemption: a space whose agents are gone
+        // (e.g. its OpenCode was closed) leaves the list even while its
+        // pane remains focused in the main area. With no agents anywhere
+        // the visible list is empty; keyboard navigation still walks the
+        // unfiltered entries, so focus/selection keep working.
         let with_agents = snapshot
             .agents
             .iter()
@@ -283,8 +284,7 @@ pub(crate) fn render_sidebar(
             .into_iter()
             .filter(|entry| {
                 let workspace = &snapshot.workspaces[entry.index];
-                Some(entry.index) == active
-                    || with_agents.contains(workspace.workspace_id.as_str())
+                with_agents.contains(workspace.workspace_id.as_str())
             })
             .collect()
     } else {
@@ -396,6 +396,7 @@ pub(crate) fn render_sidebar(
             state.selected_workspace_id.is_some(),
             dragged,
             palette,
+            state.working_phase,
         );
         let group_toggle = render_parent_group_toggle(
             buffer,
@@ -501,6 +502,7 @@ pub(crate) fn render_sidebar(
         state.agent_scroll,
         state.agent_tabs_collapsed,
         state.navigate_agent_target,
+        state.working_phase,
         hits,
     );
 
@@ -518,34 +520,6 @@ pub(crate) fn render_sidebar(
         "«",
         Style::default().fg(palette.overlay0),
     );
-}
-
-/// The active workspace for the hide-inactive filter: the focused
-/// workspace (containing the focused pane), falling back to the
-/// workspace selected in the sidebar list.
-fn active_workspace_index(
-    snapshot: &ClientShellSnapshot,
-    state: &ShellRenderState<'_>,
-) -> Option<usize> {
-    snapshot
-        .workspaces
-        .iter()
-        .position(|workspace| workspace.focused)
-        .or_else(|| {
-            snapshot.focused_workspace_id.as_deref().and_then(|id| {
-                snapshot
-                    .workspaces
-                    .iter()
-                    .position(|workspace| workspace.workspace_id == id)
-            })
-        })
-        .or_else(|| {
-            state.selected_workspace_id.and_then(|target| {
-                snapshot.workspaces.iter().position(|workspace| {
-                    target.matches(state.active_endpoint_id, &workspace.workspace_id)
-                })
-            })
-        })
 }
 
 pub(crate) fn workspace_entries(
@@ -723,21 +697,58 @@ pub(in crate::client::shell) fn render_parent_group_toggle(
     Some((toggle, key))
 }
 
+fn workspace_rollup_rank(status: crate::api::schema::AgentStatus) -> u8 {
+    use crate::api::schema::AgentStatus;
+    match status {
+        AgentStatus::Blocked => 4,
+        AgentStatus::Working => 3,
+        AgentStatus::Done => 2,
+        AgentStatus::Idle => 1,
+        AgentStatus::Unknown => 0,
+    }
+}
+
+/// Effective status of one workspace: the strongest effective agent
+/// status among its panes (tab aggregate when a tabs snapshot exists,
+/// else the panel status), falling back to the server rollup.
+fn effective_workspace_status(
+    snapshot: &ClientShellSnapshot,
+    workspace: &ClientShellWorkspace,
+) -> crate::api::schema::AgentStatus {
+    let mut best: Option<crate::api::schema::AgentStatus> = None;
+    for agent in snapshot
+        .agents
+        .iter()
+        .filter(|agent| agent.workspace_id == workspace.workspace_id)
+    {
+        let effective = agent
+            .agent_tabs
+            .as_ref()
+            .filter(|tabs| tabs.tabs.len() >= 2)
+            .and_then(|tabs| super::agent_sidebar::aggregate_tab_status(tabs))
+            .unwrap_or(agent.agent_status);
+        if best.is_none_or(|current| {
+            workspace_rollup_rank(effective) > workspace_rollup_rank(current)
+        }) {
+            best = Some(effective);
+        }
+    }
+    best.unwrap_or(workspace.agent_status)
+}
+
 pub(in crate::client::shell) fn displayed_workspace_status(
     snapshot: &ClientShellSnapshot,
     workspace: &ClientShellWorkspace,
     collapsed_groups: &HashSet<String>,
 ) -> crate::api::schema::AgentStatus {
-    let Some(worktree) = workspace
+    let grouped_parent = workspace
         .worktree
         .as_ref()
         .filter(|worktree| !worktree.is_linked_worktree)
-    else {
-        return workspace.agent_status;
+        .filter(|worktree| collapsed_groups.contains(&worktree.key));
+    let Some(worktree) = grouped_parent else {
+        return effective_workspace_status(snapshot, workspace);
     };
-    if !collapsed_groups.contains(&worktree.key) {
-        return workspace.agent_status;
-    }
     snapshot
         .workspaces
         .iter()
@@ -748,8 +759,8 @@ pub(in crate::client::shell) fn displayed_workspace_status(
                         || candidate.workspace_id == workspace.workspace_id)
             })
         })
-        .map(|candidate| candidate.agent_status)
-        .max_by_key(|status| status_priority(*status))
+        .map(|candidate| effective_workspace_status(snapshot, candidate))
+        .max_by_key(|status| workspace_rollup_rank(*status))
         .unwrap_or(workspace.agent_status)
 }
 
@@ -794,6 +805,7 @@ pub(in crate::client::shell) fn render_workspace_rows(
     navigating: bool,
     dragged: bool,
     palette: &Palette,
+    working_phase: usize,
 ) {
     for (row_index, row) in rows.iter().enumerate() {
         let y = area.y + row_index as u16;
@@ -846,7 +858,7 @@ pub(in crate::client::shell) fn render_workspace_rows(
         let spans = crate::ui::resolved_token_spans(
             row,
             (
-                status_icon(status, indicators),
+                status_icon_at(status, indicators, working_phase),
                 Style::default().fg(status_color(status, palette)),
             ),
             Style::default().fg(status_color(status, palette)),

@@ -71,6 +71,7 @@ pub(super) fn render_agent_panel(
     agent_scroll: &mut usize,
     agent_tabs_collapsed: &std::collections::HashSet<String>,
     navigate_agent_target: Option<&super::state::AgentNavigationTarget>,
+    working_phase: usize,
     hits: &mut ShellHitMap,
 ) {
     if !render_agent_panel_header(
@@ -90,6 +91,7 @@ pub(super) fn render_agent_panel(
         agent_tabs_collapsed,
         true,
         navigate_agent_target,
+        working_phase,
     );
     render_agent_list(
         buffer,
@@ -122,7 +124,7 @@ pub(super) fn render_agent_panel(
                     ));
                 }
             }
-            render_agent_row(buffer, rect, row, config);
+            render_agent_row(buffer, rect, row, config, working_phase);
         },
     );
 }
@@ -281,6 +283,7 @@ pub(super) fn agent_rows(
     agent_tabs_collapsed: &std::collections::HashSet<String>,
     include_agent_tabs: bool,
     navigate_agent_target: Option<&super::state::AgentNavigationTarget>,
+    working_phase: usize,
 ) -> Vec<AgentRow> {
     ordered_agent_pane_ids(snapshot, config.agent_panel_sort)
         .into_iter()
@@ -293,6 +296,7 @@ pub(super) fn agent_rows(
                 agent_tabs_collapsed,
                 include_agent_tabs,
                 navigate_agent_target,
+                working_phase,
             )
         })
         .collect()
@@ -306,6 +310,7 @@ pub(super) fn agent_row(
     agent_tabs_collapsed: &std::collections::HashSet<String>,
     include_agent_tabs: bool,
     navigate_agent_target: Option<&super::state::AgentNavigationTarget>,
+    working_phase: usize,
 ) -> Option<AgentRow> {
     let agent = snapshot
         .agents
@@ -387,7 +392,7 @@ pub(super) fn agent_row(
         state_text,
     );
     let mut tab_children = if tabs_expanded {
-        build_tab_children(agent_tabs.expect("checked above"), &agent.pane_id)
+        build_tab_children(agent_tabs.expect("checked above"), &agent.pane_id, working_phase)
     } else {
         Vec::new()
     };
@@ -411,7 +416,7 @@ pub(super) fn agent_row(
     })
 }
 
-fn aggregate_tab_status(
+pub(super) fn aggregate_tab_status(
     tabs: &crate::protocol::ClientShellAgentTabs,
 ) -> Option<crate::api::schema::AgentStatus> {
     use crate::api::schema::AgentStatus;
@@ -502,6 +507,7 @@ fn tab_child_titles(tabs: &crate::protocol::ClientShellAgentTabs) -> Vec<String>
 fn build_tab_children(
     tabs: &crate::protocol::ClientShellAgentTabs,
     pane_id: &str,
+    working_phase: usize,
 ) -> Vec<AgentTabChildRow> {
     let titles = tab_child_titles(tabs);
     let last = tabs.tabs.len().saturating_sub(1);
@@ -516,7 +522,11 @@ fn build_tab_children(
                 session_id: tab.session_id.clone(),
             },
             branch: if index == last { "└─" } else { "├─" },
-            glyph: tab_status_glyph(tab.state),
+            glyph: if tab.state == crate::protocol::ClientShellAgentTabState::Working {
+                working_pulse_glyph(working_phase).chars().next().unwrap_or('●')
+            } else {
+                tab_status_glyph(tab.state)
+            },
             state: tab.state,
             active: tabs.active_session_id.as_deref() == Some(tab.session_id.as_str()),
             navigate_selected: false,
@@ -563,6 +573,7 @@ pub(super) fn render_agent_row(
     rect: Rect,
     row: &AgentRow,
     config: &ClientShellConfig,
+    working_phase: usize,
 ) {
     let palette = &config.palette;
     let row_style = if row.navigate_selected {
@@ -584,7 +595,7 @@ pub(super) fn render_agent_row(
     let status_style = Style::default().fg(status_color(row.status, palette));
     let secondary = Style::default().fg(palette.overlay0);
     let icon = (
-        status_icon(row.status, config.status_indicators),
+        status_icon_at(row.status, config.status_indicators, working_phase),
         Style::default().fg(status_color(row.status, palette)),
     );
     let rows = if row.rows.is_empty() {
@@ -748,6 +759,59 @@ mod tests {
         // Done has no client-side tab state; it arrives as Unknown and
         // never raises the aggregate, so unknown-only stays None.
         assert_eq!(aggregate_tab_status(&tabs(&[Unknown, Unknown])), None);
+    }
+
+    #[test]
+    fn working_pulse_phases_are_blue_circle_half_full() {
+        use crate::api::schema::AgentStatus;
+        use crate::config::StatusIndicatorStyle;
+        for (phase, glyph) in [(0, "○"), (1, "◐"), (2, "●"), (3, "○")] {
+            assert_eq!(
+                super::super::status_icon_at(AgentStatus::Working, StatusIndicatorStyle::Dots, phase),
+                glyph,
+                "dots phase={phase}"
+            );
+            assert_eq!(
+                super::super::status_icon_at(
+                    AgentStatus::Working,
+                    StatusIndicatorStyle::Symbols,
+                    phase
+                ),
+                glyph,
+                "symbols phase={phase}"
+            );
+        }
+        assert_eq!(
+            super::super::status_icon_at(AgentStatus::Idle, StatusIndicatorStyle::Dots, 1),
+            "○"
+        );
+        assert_eq!(
+            super::super::status_icon_at(AgentStatus::Blocked, StatusIndicatorStyle::Symbols, 1),
+            "×"
+        );
+        assert_eq!(
+            super::super::status_icon_at(AgentStatus::Blocked, StatusIndicatorStyle::Dots, 1),
+            "●"
+        );
+        let palette = crate::app::state::Palette::catppuccin();
+        assert_eq!(
+            super::super::status_color(AgentStatus::Working, &palette),
+            palette.blue
+        );
+        let one_dark = crate::app::state::Palette::one_dark();
+        assert_eq!(one_dark.blue, ratatui::style::Color::Rgb(97, 175, 239));
+        assert_eq!(
+            super::super::status_color(AgentStatus::Working, &one_dark),
+            ratatui::style::Color::Rgb(97, 175, 239)
+        );
+        assert_eq!(
+            super::super::status_color(AgentStatus::Idle, &palette),
+            palette.green
+        );
+        assert_eq!(
+            super::super::status_color(AgentStatus::Blocked, &palette),
+            palette.red
+        );
     }
 
     #[test]

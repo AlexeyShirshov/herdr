@@ -78,6 +78,7 @@ impl ClientShellState {
             reveal_navigation_workspace: &mut self.reveal_navigation_workspace,
             hide_inactive_workspaces: self.hide_inactive_workspaces,
             navigate_agent_target: self.navigate_agent_target.as_ref(),
+            working_phase: self.working_pulse_phase,
             dragged_workspace_id: None,
             workspace_drop_indicator_row: None,
         };
@@ -237,6 +238,7 @@ impl ClientShellState {
                 reveal_navigation_workspace: &mut self.reveal_navigation_workspace,
                 hide_inactive_workspaces: self.hide_inactive_workspaces,
                 navigate_agent_target: self.navigate_agent_target.as_ref(),
+                working_phase: self.working_pulse_phase,
                 dragged_workspace_id,
                 workspace_drop_indicator_row,
             },

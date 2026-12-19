@@ -2041,6 +2041,7 @@ impl ClientShellState {
                 if super::contains(self.hits.spaces_hide_toggle, point) {
                     self.hide_inactive_workspaces = !self.hide_inactive_workspaces;
                     self.workspace_scroll = 0;
+                    self.persist_chrome_preferences(outcome);
                     outcome.repaint = true;
                     return;
                 }

@@ -290,6 +290,54 @@ fn duplicate_repo_parents_remain_visible_and_focusable_when_collapsed() {
 }
 
 #[test]
+fn hide_inactive_workspaces_persists_across_client_restart() {
+    let path = std::env::temp_dir().join(format!(
+        "herdr-shell-hide-inactive-state-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let make_state = |path: &std::path::Path| {
+        let config =
+            ClientShellConfig::from_config(&Config::default()).with_preferences_path(path.to_path_buf());
+        let mut state = ClientShellState::new(config);
+        state.set_snapshot(Box::new(snapshot()));
+        state.set_pane_surface(surface());
+        state
+    };
+    let click_toggle = |state: &mut ClientShellState| {
+        state.compose(106, 24).expect("frame");
+        let toggle = state.hits.spaces_hide_toggle;
+        assert!(toggle.width > 0, "eye toggle must be hit-testable");
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle.x,
+            row: toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    };
+
+    // No saved value: default off. Toggling on persists immediately.
+    {
+        let mut state = make_state(&path);
+        assert!(!state.hide_inactive_workspaces);
+        click_toggle(&mut state);
+        assert!(state.hide_inactive_workspaces);
+    }
+    // A fresh client state loads the persisted flag.
+    {
+        let mut state = make_state(&path);
+        assert!(state.hide_inactive_workspaces);
+        click_toggle(&mut state);
+        assert!(!state.hide_inactive_workspaces);
+    }
+    {
+        let state = make_state(&path);
+        assert!(!state.hide_inactive_workspaces);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn spaces_hide_toggle_hides_workspaces_without_agents() {
     let mut projected = snapshot();
     for index in 2..=4 {
@@ -300,6 +348,16 @@ fn spaces_hide_toggle_hides_workspaces_without_agents() {
         workspace.focused = false;
         projected.workspaces.push(workspace);
     }
+    projected.panes.push(ClientShellPane {
+        pane_id: "pane_4".into(),
+        workspace_id: "ws_4".into(),
+        tab_id: "tab_1".into(),
+        label: None,
+        cwd: Some("/repo".into()),
+        foreground_cwd: Some("/repo".into()),
+        focused: false,
+        right_click_passthrough: false,
+    });
     // ws_1 is focused but has no agent; ws_2/ws_4 host agents; ws_3 has none.
     for workspace_id in ["ws_2", "ws_4"] {
         let pane_id = format!("pane_{}", &workspace_id[3..]);
@@ -401,15 +459,16 @@ fn spaces_hide_toggle_hides_workspaces_without_agents() {
     assert!(state.hide_inactive_workspaces);
 
     let frame = state.compose(106, 24).expect("filtered workspaces");
-    // Focused-without-agent (ws_1) plus agent-hosting (ws_2, ws_4) stay
-    // visible; ws_3 has no agents and is not focused, so it is hidden.
+    // Only agent-hosting workspaces (ws_2, ws_4) stay visible. There is
+    // no focused-workspace exemption: ws_1 is focused but has no agents,
+    // and ws_3 has neither, so both are hidden.
     let visible = state
         .hits
         .workspaces
         .iter()
         .map(|hit| hit.workspace_id.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(visible, ["ws_1", "ws_2", "ws_4"]);
+    assert_eq!(visible, ["ws_2", "ws_4"]);
     let toggle = state.hits.spaces_hide_toggle;
     assert_eq!(
         rows_of(&frame)[toggle.y as usize]
@@ -419,14 +478,13 @@ fn spaces_hide_toggle_hides_workspaces_without_agents() {
         "eye-slash glyph while inactive spaces are hidden"
     );
 
-    // When focus moves to an agent-less workspace, that workspace joins
-    // the visible set and the previously focused agent-less one drops.
+    // Removing an agent hides its workspace on the next plain re-render
+    // (no clicks): pane focus is on pane_4 (ws_4), while ws_1 still
+    // carries a stale focused flag / focused_workspace_id.
     let mut updated = state.snapshot.as_deref().expect("snapshot").clone();
-    for workspace in &mut updated.workspaces {
-        workspace.focused = workspace.workspace_id == "ws_3";
-    }
-    updated.focused_workspace_id = Some("ws_3".into());
-    state.set_snapshot(Box::new(updated));
+    updated.agents.retain(|agent| agent.pane_id != "pane_2");
+    updated.focused_pane_id = Some("pane_4".into());
+    state.set_snapshot(Box::new(updated.clone()));
     state.compose(106, 24).expect("refiltered workspaces");
     let visible = state
         .hits
@@ -434,7 +492,60 @@ fn spaces_hide_toggle_hides_workspaces_without_agents() {
         .iter()
         .map(|hit| hit.workspace_id.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(visible, ["ws_2", "ws_3", "ws_4"]);
+    assert_eq!(visible, ["ws_4"]);
+
+    // An agent appearing in ws_3 makes that workspace visible again.
+    let mut ws3_agent = updated.agents[0].clone();
+    ws3_agent.pane_id = "pane_3".into();
+    ws3_agent.workspace_id = "ws_3".into();
+    updated.agents.push(ws3_agent);
+    state.set_snapshot(Box::new(updated.clone()));
+    state.compose(106, 24).expect("agent appeared");
+    let visible = state
+        .hits
+        .workspaces
+        .iter()
+        .map(|hit| hit.workspace_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(visible, ["ws_3", "ws_4"]);
+
+    // Pointing pane focus back at pane_1 (ws_1, no agents) does not
+    // resurrect ws_1: focus alone never keeps a workspace in the
+    // active list. The focused pane itself is unaffected in the main
+    // area; only its Spaces row is hidden.
+    updated.focused_pane_id = Some("pane_1".into());
+    state.set_snapshot(Box::new(updated));
+    state.compose(106, 24).expect("pane focus moved");
+    let visible = state
+        .hits
+        .workspaces
+        .iter()
+        .map(|hit| hit.workspace_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(visible, ["ws_3", "ws_4"]);
+
+    // No agents anywhere: the visible list is empty and rendering the
+    // spaces body must not panic or invent rows.
+    let mut ws1_agent = state.snapshot.as_deref().expect("snapshot").agents[0].clone();
+    ws1_agent.pane_id = "pane_1".into();
+    ws1_agent.workspace_id = "ws_1".into();
+    let mut updated = state.snapshot.as_deref().expect("snapshot").clone();
+    updated.agents.clear();
+    state.set_snapshot(Box::new(updated.clone()));
+    state.compose(106, 24).expect("no active workspaces");
+    assert!(state.hits.workspaces.is_empty());
+
+    // An agent in the focused ws_1 makes exactly that workspace visible.
+    updated.agents.push(ws1_agent);
+    state.set_snapshot(Box::new(updated.clone()));
+    state.compose(106, 24).expect("agent back in focused workspace");
+    let visible = state
+        .hits
+        .workspaces
+        .iter()
+        .map(|hit| hit.workspace_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(visible, ["ws_1"]);
 
     // Toggling off shows every workspace again.
     let toggle = state.hits.spaces_hide_toggle;
@@ -447,6 +558,209 @@ fn spaces_hide_toggle_hides_workspaces_without_agents() {
     assert!(!state.hide_inactive_workspaces);
     state.compose(106, 24).expect("unfiltered workspaces");
     assert_eq!(state.hits.workspaces.len(), 4);
+}
+
+#[test]
+fn working_pulse_tick_advances_every_1000ms() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut projected = snapshot();
+    projected.workspaces[0].agent_status = AgentStatus::Working;
+    state.set_snapshot(Box::new(projected));
+    let t0 = state.started_at;
+    assert!(!state.tick_working_pulse(t0));
+    assert_eq!(state.working_pulse_phase, 0);
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(999)));
+    assert_eq!(state.working_pulse_phase, 0);
+    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(1_000)));
+    assert_eq!(state.working_pulse_phase, 1);
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(1_999)));
+    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(2_000)));
+    assert_eq!(state.working_pulse_phase, 2);
+    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(3_000)));
+    assert_eq!(state.working_pulse_phase, 0);
+
+    // Going idle never resets the stored phase (it keeps tracking
+    // elapsed time) and never repaints for the pulse.
+    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(4_000)));
+    assert_eq!(state.working_pulse_phase, 1);
+    let mut updated = state.snapshot.as_deref().expect("snapshot").clone();
+    updated.workspaces[0].agent_status = AgentStatus::Idle;
+    state.set_snapshot(Box::new(updated));
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(4_100)));
+    assert_eq!(state.working_pulse_phase, 1);
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(5_100)));
+    assert_eq!(state.working_pulse_phase, 2);
+}
+
+#[test]
+fn evicted_working_tabs_snapshot_stops_child_rows_and_pulse() {
+    use crate::protocol::ClientShellAgentTabState;
+    let config = ClientShellConfig::from_config(&Config::default());
+    let collapsed = std::collections::HashSet::new();
+    let rows_of = |snapshot: &ClientShellSnapshot| {
+        crate::client::shell::agent_sidebar::agent_rows(
+            snapshot,
+            &config,
+            None,
+            &collapsed,
+            true,
+            None,
+            2,
+        )
+    };
+
+    // A live agent whose snapshot has a working tab: child row spins at
+    // pulse phase 2.
+    let live = two_tab_snapshot(1);
+    let rows = rows_of(&live);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].tab_children.len(), 2);
+    assert_eq!(
+        rows[0].tab_children[0].state,
+        ClientShellAgentTabState::Working
+    );
+    assert_eq!(rows[0].tab_children[0].glyph, '●');
+
+    // Integration disconnect: the server snapshot no longer carries the
+    // tabs, so the children are gone even if the panel row lingers a beat.
+    let mut disconnected = live.clone();
+    disconnected.agents[0].agent_tabs = None;
+    let rows = rows_of(&disconnected);
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].has_agent_tabs);
+    assert!(rows[0].tab_children.is_empty());
+
+    // The working pulse is driven purely by the current snapshot: live
+    // working tabs advance it, the disconnected snapshot stops it for good.
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(two_tab_snapshot(1)));
+    let t0 = state.started_at;
+    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(1_000)));
+    assert_eq!(state.working_pulse_phase, 1);
+    state.set_snapshot(Box::new(disconnected.clone()));
+    // No working status left: the stored phase keeps tracking elapsed
+    // time but the pulse never asks for a repaint again.
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(2_000)));
+    assert_eq!(state.working_pulse_phase, 2);
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(3_000)));
+    assert_eq!(state.working_pulse_phase, 0);
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(9_000)));
+
+    // Fully gone: no agent row at all once the agent leaves the snapshot.
+    let mut gone = disconnected;
+    gone.agents.clear();
+    assert!(rows_of(&gone).is_empty());
+    assert!(
+        crate::client::shell::agent_sidebar::agent_row(
+            &gone,
+            "pane_1",
+            &config,
+            None,
+            &collapsed,
+            true,
+            None,
+            2,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn working_pulse_boundaries_drive_parent_child_and_rollup_glyphs() {
+    use crate::protocol::ClientShellAgentTabState;
+    let config = ClientShellConfig::from_config(&Config::default());
+    let collapsed = std::collections::HashSet::new();
+    let live = two_tab_snapshot(1);
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(live.clone()));
+    let t0 = state.started_at;
+    for (ms, phase, glyph) in [
+        (0_u128, 0_usize, '○'),
+        (999, 0, '○'),
+        (1_000, 1, '◐'),
+        (1_999, 1, '◐'),
+        (2_000, 2, '●'),
+        (2_999, 2, '●'),
+        (3_000, 0, '○'),
+    ] {
+        let _ = state.tick_working_pulse(t0 + std::time::Duration::from_millis(ms as u64));
+        assert_eq!(state.working_pulse_phase, phase, "ms={ms}");
+        let row = crate::client::shell::agent_sidebar::agent_row(
+            &live,
+            "pane_1",
+            &config,
+            None,
+            &collapsed,
+            true,
+            None,
+            phase,
+        )
+        .expect("agent row");
+        assert_eq!(row.status, AgentStatus::Working, "ms={ms}");
+        // Parent glyph: the same status_icon_at the row renderer uses.
+        assert_eq!(
+            super::status_icon_at(row.status, config.status_indicators, phase)
+                .chars()
+                .next()
+                .expect("glyph"),
+            glyph,
+            "parent ms={ms}"
+        );
+        // Child glyph baked at row-build time from the same phase.
+        assert_eq!(row.tab_children[0].state, ClientShellAgentTabState::Working);
+        assert_eq!(row.tab_children[0].glyph, glyph, "child ms={ms}");
+        // Workspace rollup status feeds the identical icon call.
+        let ws_status = crate::client::shell::sidebar::displayed_workspace_status(
+            &live,
+            &live.workspaces[0],
+            &collapsed,
+        );
+        assert_eq!(ws_status, AgentStatus::Working, "ms={ms}");
+        assert_eq!(
+            super::status_icon_at(ws_status, config.status_indicators, phase)
+                .chars()
+                .next()
+                .expect("glyph"),
+            glyph,
+            "rollup ms={ms}"
+        );
+    }
+}
+
+#[test]
+fn workspace_status_rolls_up_effective_agent_statuses() {
+    use crate::protocol::ClientShellAgentTabState;
+    let displayed = |snapshot: &ClientShellSnapshot, index: usize| {
+        crate::client::shell::sidebar::displayed_workspace_status(
+            snapshot,
+            &snapshot.workspaces[index],
+            &std::collections::HashSet::new(),
+        )
+    };
+    // two_tab_snapshot: ws_1 server rollup Idle, agent panel Idle with
+    // tabs [Working, Idle] -> workspace rolls up to Working.
+    let mut projected = two_tab_snapshot(1);
+    assert_eq!(displayed(&projected, 0), AgentStatus::Working);
+
+    let tabs = projected.agents[0].agent_tabs.as_mut().expect("tabs");
+    tabs.tabs[0].state = ClientShellAgentTabState::Blocked;
+    assert_eq!(displayed(&projected, 0), AgentStatus::Blocked);
+
+    let tabs = projected.agents[0].agent_tabs.as_mut().expect("tabs");
+    for tab in &mut tabs.tabs {
+        tab.state = ClientShellAgentTabState::Idle;
+    }
+    assert_eq!(displayed(&projected, 0), AgentStatus::Idle);
+
+    // No tabs snapshot: the agent's panel status is used.
+    projected.agents[0].agent_tabs = None;
+    projected.agents[0].agent_status = AgentStatus::Working;
+    assert_eq!(displayed(&projected, 0), AgentStatus::Working);
+
+    // No agents at all: the server workspace rollup is the fallback.
+    projected.agents.clear();
+    projected.workspaces[0].agent_status = AgentStatus::Done;
+    assert_eq!(displayed(&projected, 0), AgentStatus::Done);
 }
 
 #[test]
@@ -1064,6 +1378,7 @@ fn expanded_parent_status_aggregates_all_agent_tabs() {
             &collapsed_groups,
             true,
             None,
+            0,
         )
         .expect("agent row")
         .status
@@ -1151,6 +1466,7 @@ fn agent_navigation_moves_across_parents_and_children() {
         &state.agent_tabs_collapsed,
         true,
         state.navigate_agent_target.as_ref(),
+        0,
     );
     assert!(rows[0]
         .tab_children
