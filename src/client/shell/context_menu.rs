@@ -4,7 +4,10 @@ impl ClientContextMenuOverlay {
     pub(super) fn items(&self) -> Vec<ClientContextMenuItem> {
         use ClientContextMenuAction as Action;
 
-        let item = |label, action| ClientContextMenuItem { label, action };
+        let item = |label: &str, action| ClientContextMenuItem {
+            label: label.to_owned(),
+            action,
+        };
         match &self.target {
             ClientContextMenuTarget::Workspace { is_git: false, .. } => {
                 vec![item("Rename", Action::Rename), item("Close", Action::Close)]
@@ -45,6 +48,13 @@ impl ClientContextMenuOverlay {
                     Action::ToggleGroup,
                 ),
             ],
+            ClientContextMenuTarget::HiddenWorkspaces { workspaces } => workspaces
+                .iter()
+                .map(|workspace| ClientContextMenuItem {
+                    label: workspace.label.clone(),
+                    action: Action::FocusWorkspace,
+                })
+                .collect(),
             ClientContextMenuTarget::Tab { .. } => vec![
                 item("New tab", Action::NewTab),
                 item("Rename", Action::Rename),
@@ -123,6 +133,57 @@ impl ClientShellState {
         }));
     }
 
+    // Right-click on the Spaces eye: list the workspaces the eye filter
+    // currently hides (sidebar entries without agent panes, in sidebar
+    // order). Selecting one focuses its first tab (not the tab that was
+    // active when it was last visited) and reveals its row while focused.
+    pub(super) fn open_hidden_workspaces_menu(&mut self, x: u16, y: u16) -> bool {
+        if !self.hide_inactive_workspaces {
+            return false;
+        }
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return false;
+        };
+        let with_agents = snapshot
+            .agents
+            .iter()
+            .map(|agent| agent.workspace_id.as_str())
+            .collect::<HashSet<_>>();
+        let empty_collapsed_groups = HashSet::new();
+        let collapsed_groups = self
+            .collapsed_groups_for_endpoint(&self.active_endpoint_id)
+            .unwrap_or(&empty_collapsed_groups);
+        let revealed_hidden_workspaces = &self.revealed_hidden_workspaces;
+        let workspaces = super::sidebar::workspace_entries(snapshot, collapsed_groups)
+            .into_iter()
+            .filter_map(|entry| {
+                let workspace = &snapshot.workspaces[entry.index];
+                let hidden = !with_agents.contains(workspace.workspace_id.as_str())
+                    && !(workspace.focused
+                        && revealed_hidden_workspaces.contains(workspace.workspace_id.as_str()));
+                hidden.then(|| ClientHiddenWorkspace {
+                    workspace_id: workspace.workspace_id.clone(),
+                    label: workspace.label.clone(),
+                    first_tab_id: snapshot
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.workspace_id == workspace.workspace_id)
+                        .map(|tab| tab.tab_id.clone()),
+                })
+            })
+            .collect::<Vec<_>>();
+        if workspaces.is_empty() {
+            return false;
+        }
+        self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            target: ClientContextMenuTarget::HiddenWorkspaces { workspaces },
+            x,
+            y,
+            highlighted: 0,
+        }));
+        true
+    }
+
     pub(super) fn open_tab_context_menu(&mut self, tab_id: String, x: u16, y: u16) {
         let Some(tab) = self
             .snapshot
@@ -197,6 +258,32 @@ impl ClientShellState {
                 close_group,
                 ..
             } => self.activate_workspace_context_action(workspace_id, close_group, action, outcome),
+            ClientContextMenuTarget::HiddenWorkspaces { workspaces } => {
+                if action == ClientContextMenuAction::FocusWorkspace {
+                    if let Some(workspace) = workspaces.get(index) {
+                        let workspace_id = workspace.workspace_id.clone();
+                        // Reveal before focusing so the row appears in the
+                        // sidebar as soon as the focused snapshot arrives.
+                        self.revealed_hidden_workspaces.insert(workspace_id.clone());
+                        // Open on the first tab, not the workspace's last
+                        // active one: a tab focus also switches the
+                        // workspace on the server. Without a captured tab
+                        // (no tabs in the snapshot), fall back to plain
+                        // workspace focus.
+                        let target = match &workspace.first_tab_id {
+                            Some(tab_id) => {
+                                ClientEndpointFocusTarget::Tab(tab_id.clone())
+                            }
+                            None => ClientEndpointFocusTarget::Workspace(workspace_id),
+                        };
+                        self.focus_or_activate(
+                            self.active_endpoint_id.clone(),
+                            target,
+                            outcome,
+                        );
+                    }
+                }
+            }
             ClientContextMenuTarget::Tab {
                 tab_id,
                 workspace_id,

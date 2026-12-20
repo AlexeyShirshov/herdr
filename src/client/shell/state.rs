@@ -561,6 +561,7 @@ pub(super) enum ClientContextMenuAction {
     Zoom,
     ToggleRightClickPassthrough,
     ClosePane,
+    FocusWorkspace,
 }
 
 #[derive(Debug)]
@@ -584,6 +585,19 @@ pub(super) enum ClientContextMenuTarget {
         has_manual_label: bool,
         right_click_passthrough: bool,
     },
+    HiddenWorkspaces {
+        workspaces: Vec<ClientHiddenWorkspace>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ClientHiddenWorkspace {
+    pub(super) workspace_id: String,
+    pub(super) label: String,
+    /// First tab in tab-bar order, captured when the menu opened.
+    /// `None` when the snapshot carries no tab for the workspace;
+    /// activation then falls back to plain workspace focus.
+    pub(super) first_tab_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -595,7 +609,7 @@ pub(super) struct ClientContextMenuOverlay {
 }
 
 pub(super) struct ClientContextMenuItem {
-    pub(super) label: &'static str,
+    pub(super) label: String,
     pub(super) action: ClientContextMenuAction,
 }
 
@@ -931,6 +945,10 @@ pub(crate) struct ClientShellState {
     /// Spaces header eye toggle: when true only the active workspace is
     /// shown. In-memory only (not persisted); resets with the client.
     pub(super) hide_inactive_workspaces: bool,
+    /// Workspaces opened from the hidden-spaces popup: while focused they
+    /// stay listed even though the eye filter would hide them (they have
+    /// no agent panes). Memory only, like the filter toggle itself.
+    pub(super) revealed_hidden_workspaces: HashSet<String>,
     pub(super) started_at: std::time::Instant,
     pub(super) working_pulse_phase: usize,
     pub(super) agent_scroll: usize,
@@ -1114,6 +1132,7 @@ impl ClientShellState {
             agent_tab_focus_ready: None,
             workspace_scroll: 0,
             hide_inactive_workspaces: preferences.hide_inactive_workspaces.unwrap_or(false),
+            revealed_hidden_workspaces: HashSet::new(),
             started_at: std::time::Instant::now(),
             working_pulse_phase: 0,
             agent_scroll: 0,

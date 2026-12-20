@@ -1438,6 +1438,14 @@ impl ClientShellState {
                         outcome.repaint = true;
                     }
                 }
+                MouseEventKind::ScrollUp => {
+                    self.move_context_menu_selection(-1);
+                    outcome.repaint = true;
+                }
+                MouseEventKind::ScrollDown => {
+                    self.move_context_menu_selection(1);
+                    outcome.repaint = true;
+                }
                 _ => {}
             }
             return;
@@ -1833,6 +1841,12 @@ impl ClientShellState {
                     }
                 }
                 if !self.config.mouse_capture {
+                    return;
+                }
+                if super::contains(self.hits.spaces_hide_toggle, point)
+                    && self.open_hidden_workspaces_menu(mouse.column, mouse.row)
+                {
+                    outcome.repaint = true;
                     return;
                 }
                 let workspace_id = (!self.sidebar_collapsed)

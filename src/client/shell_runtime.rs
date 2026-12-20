@@ -21,11 +21,12 @@ pub(super) fn dispatch_client_shell_actions(
                     endpoints.active_id() == &endpoint_id
                         && (endpoints.active_surface_available()
                             // The coherent target is visible before its input fence opens.
-                            // Retain workspace navigation; sending remains gated below.
+                            // Retain workspace/tab navigation; sending remains gated below.
                             || (connection.surface_active
                                 && matches!(
                                     request.method,
                                     crate::api::schema::Method::WorkspaceFocus(_)
+                                        | crate::api::schema::Method::TabFocus(_)
                                 )))
                 }) {
                     endpoint_commands.enqueue(endpoint_id, connection.generation, boot_id, request);

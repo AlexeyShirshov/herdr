@@ -270,11 +270,14 @@ pub(crate) fn render_sidebar(
     let entries = workspace_entries(snapshot, state.collapsed_groups);
     let entries = if state.hide_inactive_workspaces {
         // Active means hosting at least one agent pane. There is no
-        // focused-workspace exemption: a space whose agents are gone
-        // (e.g. its OpenCode was closed) leaves the list even while its
-        // pane remains focused in the main area. With no agents anywhere
-        // the visible list is empty; keyboard navigation still walks the
-        // unfiltered entries, so focus/selection keep working.
+        // general focused-workspace exemption: a space whose agents are
+        // gone (e.g. its OpenCode was closed) leaves the list even while
+        // its pane remains focused in the main area. The one exception is
+        // a space opened from the hidden-spaces popup: while it stays
+        // focused it remains listed, so the just-opened space is visible
+        // even without agents. With no agents anywhere the visible list
+        // can still be empty; keyboard navigation walks the unfiltered
+        // entries, so focus/selection keep working.
         let with_agents = snapshot
             .agents
             .iter()
@@ -285,6 +288,10 @@ pub(crate) fn render_sidebar(
             .filter(|entry| {
                 let workspace = &snapshot.workspaces[entry.index];
                 with_agents.contains(workspace.workspace_id.as_str())
+                    || (workspace.focused
+                        && state
+                            .revealed_hidden_workspaces
+                            .contains(workspace.workspace_id.as_str()))
             })
             .collect()
     } else {

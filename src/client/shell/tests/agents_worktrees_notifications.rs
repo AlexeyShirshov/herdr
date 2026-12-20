@@ -348,6 +348,29 @@ fn spaces_hide_toggle_hides_workspaces_without_agents() {
         workspace.focused = false;
         projected.workspaces.push(workspace);
     }
+    // ws_3 has two tabs and its last-active tab is the second one; the
+    // hidden-spaces popup must open the first tab instead.
+    for (tab_id, number, label) in [
+        ("tab_ws3_first", 1, "3-1"),
+        ("tab_ws3_last", 2, "3-2"),
+    ] {
+        projected.tabs.push(ClientShellTab {
+            tab_id: tab_id.into(),
+            workspace_id: "ws_3".into(),
+            number,
+            label: label.into(),
+            custom_label: false,
+            zoomed: false,
+            focused: false,
+            agent_status: AgentStatus::Idle,
+        });
+    }
+    projected
+        .workspaces
+        .iter_mut()
+        .find(|workspace| workspace.workspace_id == "ws_3")
+        .expect("ws_3 workspace")
+        .active_tab_id = "tab_ws3_last".into();
     projected.panes.push(ClientShellPane {
         pane_id: "pane_4".into(),
         workspace_id: "ws_4".into(),
@@ -478,6 +501,82 @@ fn spaces_hide_toggle_hides_workspaces_without_agents() {
         "eye-slash glyph while inactive spaces are hidden"
     );
 
+    // Right-click on the eye lists the hidden workspaces (ws_1 and ws_3
+    // have no agents); selecting one focuses it while the filter stays on.
+    let right_click =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: toggle.x,
+            row: toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(right_click.repaint);
+    let hidden_items = match state.overlay.as_ref() {
+        Some(ClientShellOverlay::ContextMenu(menu)) => menu.items(),
+        _ => panic!("right-click on the eye should open the hidden workspaces menu"),
+    };
+    assert_eq!(
+        hidden_items
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>(),
+        ["client-shell", "workspace-3"]
+    );
+    assert!(hidden_items
+        .iter()
+        .all(|item| item.action == ClientContextMenuAction::FocusWorkspace));
+    state.compose(106, 24).expect("hidden workspaces menu");
+    let second_row = state.hits.context_menu_rows[1].0;
+    let outcome =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: second_row.x + 1,
+            row: second_row.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    // Selecting a hidden workspace opens its first tab (tab_ws3_first),
+    // not its last-active tab (tab_ws3_last).
+    assert!(matches!(
+        &outcome.actions[..],
+        [ClientShellAction::Endpoint { request, .. }]
+            if matches!(
+                &request.method,
+                crate::api::schema::Method::TabFocus(target)
+                    if target.tab_id == "tab_ws3_first"
+            )
+    ));
+    assert!(state.overlay.is_none());
+    assert!(
+        state.hide_inactive_workspaces,
+        "focusing a hidden workspace keeps the eye filter on"
+    );
+
+    // Once the server snapshot reports ws_3 focused, the revealed row
+    // stays listed even though ws_3 still has no agents.
+    let mut focused_snapshot = state.snapshot.as_deref().expect("snapshot").clone();
+    for workspace in &mut focused_snapshot.workspaces {
+        workspace.focused = workspace.workspace_id == "ws_3";
+    }
+    focused_snapshot.focused_workspace_id = Some("ws_3".into());
+    state.set_snapshot(Box::new(focused_snapshot));
+    state.compose(106, 24).expect("revealed workspace focused");
+    let visible = state
+        .hits
+        .workspaces
+        .iter()
+        .map(|hit| hit.workspace_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(visible, ["ws_2", "ws_3", "ws_4"]);
+
+    // Restore the original focused snapshot for the steps below: focus
+    // alone (ws_1, never revealed) is still no exemption.
+    let mut restored = state.snapshot.as_deref().expect("snapshot").clone();
+    for workspace in &mut restored.workspaces {
+        workspace.focused = workspace.workspace_id == "ws_1";
+    }
+    restored.focused_workspace_id = Some("ws_1".into());
+    state.set_snapshot(Box::new(restored));
+
     // Removing an agent hides its workspace on the next plain re-render
     // (no clicks): pane focus is on pane_4 (ws_4), while ws_1 still
     // carries a stale focused flag / focused_workspace_id.
@@ -558,6 +657,17 @@ fn spaces_hide_toggle_hides_workspaces_without_agents() {
     assert!(!state.hide_inactive_workspaces);
     state.compose(106, 24).expect("unfiltered workspaces");
     assert_eq!(state.hits.workspaces.len(), 4);
+
+    // With the filter off nothing is hidden, so right-clicking the eye
+    // opens no menu.
+    let toggle = state.hits.spaces_hide_toggle;
+    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: toggle.x,
+        row: toggle.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    assert!(state.overlay.is_none());
 }
 
 #[test]
