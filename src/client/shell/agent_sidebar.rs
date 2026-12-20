@@ -115,6 +115,10 @@ pub(super) fn render_agent_panel(
                 hits.agent_tab_toggles
                     .push((Rect::new(rect.x, rect.y, 2, 1), row.pane_id.clone()));
             }
+            if let Some(close_rect) = agent_close_button_rect(rect) {
+                hits.agent_close_buttons
+                    .push((close_rect, row.pane_id.clone()));
+            }
             for (index, child) in row.tab_children.iter().enumerate() {
                 let line = parent_height as usize + index;
                 if line < rect.height as usize {
@@ -124,7 +128,7 @@ pub(super) fn render_agent_panel(
                     ));
                 }
             }
-            render_agent_row(buffer, rect, row, config, working_phase);
+            render_agent_row(buffer, rect, row, config, working_phase, true);
         },
     );
 }
@@ -570,12 +574,20 @@ fn navigation_selection_bg(palette: &Palette) -> ratatui::style::Color {
     }
 }
 
+/// Close-button hit area on the first line of an agent row: a blank
+/// separator cell plus the glyph cell at the right edge. Rows narrower
+/// than this keep the full width for their tokens and get no button.
+pub(super) fn agent_close_button_rect(rect: Rect) -> Option<Rect> {
+    (rect.width >= 6 && rect.height > 0).then(|| Rect::new(rect.x + rect.width - 2, rect.y, 2, 1))
+}
+
 pub(super) fn render_agent_row(
     buffer: &mut Buffer,
     rect: Rect,
     row: &AgentRow,
     config: &ClientShellConfig,
     working_phase: usize,
+    show_close_button: bool,
 ) {
     let palette = &config.palette;
     let row_style = if row.navigate_selected {
@@ -618,6 +630,13 @@ pub(super) fn render_agent_row(
             " ".repeat(3)
         };
         let indent_width = display_width(&prefix);
+        // The close button owns the last two cells of the first line.
+        let reserve_width =
+            if index == 0 && show_close_button && agent_close_button_rect(rect).is_some() {
+                2
+            } else {
+                0
+            };
         let mut spans = vec![ratatui::text::Span::raw(prefix)];
         spans.extend(crate::ui::resolved_token_spans(
             tokens,
@@ -627,7 +646,9 @@ pub(super) fn render_agent_row(
             secondary,
             secondary,
             palette,
-            rect.width.saturating_sub(indent_width as u16) as usize,
+            rect.width
+                .saturating_sub(indent_width as u16)
+                .saturating_sub(reserve_width) as usize,
         ));
         Paragraph::new(Line::from(spans)).style(row_style).render(
             Rect::new(rect.x, rect.y + index as u16, rect.width, 1),
@@ -635,6 +656,15 @@ pub(super) fn render_agent_row(
         );
     }
     let parent_lines = rows.len();
+    if show_close_button {
+        if let Some(close_rect) = agent_close_button_rect(rect) {
+            // Keep the row background already painted under the cell;
+            // only swap the glyph and foreground.
+            if let Some(cell) = buffer.cell_mut((close_rect.x + 1, close_rect.y)) {
+                cell.set_char('×').set_fg(palette.overlay0);
+            }
+        }
+    }
     for (index, child) in row.tab_children.iter().enumerate() {
         let line = parent_lines + index;
         if line >= rect.height as usize {

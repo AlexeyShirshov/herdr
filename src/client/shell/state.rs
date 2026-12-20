@@ -101,6 +101,7 @@ pub(super) struct ShellHitMap {
     pub(super) endpoint_agents: Vec<(Rect, ClientEndpointId, String)>,
     pub(super) agent_tab_toggles: Vec<(Rect, String)>,
     pub(super) agent_tab_children: Vec<(Rect, AgentTabChildTarget)>,
+    pub(super) agent_close_buttons: Vec<(Rect, String)>,
     pub(super) agent_body: Rect,
     pub(super) agent_scrollbar: Rect,
     pub(super) agent_scroll_metrics: Option<crate::pane::ScrollMetrics>,

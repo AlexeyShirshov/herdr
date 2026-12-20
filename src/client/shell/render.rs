@@ -339,6 +339,7 @@ pub(super) fn render_shell(
         hits.endpoint_agents.clear();
         hits.agent_tab_toggles.clear();
         hits.agent_tab_children.clear();
+        hits.agent_close_buttons.clear();
         hits.tab_scroll_left = Rect::default();
         hits.tab_scroll_right = Rect::default();
         hits.new_tab = Rect::default();

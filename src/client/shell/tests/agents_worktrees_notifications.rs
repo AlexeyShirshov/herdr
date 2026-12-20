@@ -1765,6 +1765,31 @@ fn agent_tab_focus_times_out_and_late_result_does_not_focus() {
 }
 
 #[test]
+fn agent_close_button_closes_the_harness_not_the_pane() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(two_tab_snapshot(1)));
+    state.set_pane_surface(surface_at(1));
+    let frame = state.compose(106, 30).expect("agent close frame");
+    let text = frame_text(&frame);
+    assert!(text.contains('×'), "frame: {text}");
+    assert_eq!(state.hits.agent_close_buttons.len(), 1);
+    let (rect, pane_id) = state.hits.agent_close_buttons[0].clone();
+    assert_eq!(pane_id, "pane_1");
+    assert_eq!(rect.width, 2);
+
+    // The click closes the harness process in the pane via agent.close;
+    // it must not focus the pane or close the pane itself.
+    let click = state.handle_raw_events(vec![mouse_down(rect.x, rect.y)]);
+    assert!(matches!(
+        &click.actions[..],
+        [ClientShellAction::Endpoint { request, .. }]
+            if matches!(&request.method, crate::api::schema::Method::AgentClose(target)
+                if target.target == "pane_1")
+    ));
+    assert!(state.overlay.is_none());
+}
+
+#[test]
 fn muted_agent_sidebar_rows_do_not_stack_terminal_faint() {
     let mut projected = snapshot();
     projected.tabs[0].label = "second".into();

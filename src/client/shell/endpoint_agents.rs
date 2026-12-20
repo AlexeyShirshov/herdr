@@ -74,7 +74,24 @@ pub(super) fn render_expanded(
         hits,
         |row| row.agent.rows.len(),
         |buffer, rect, row, hits| {
-            super::agent_sidebar::render_agent_row(buffer, rect, &row.agent, config, working_phase);
+            // The close button closes the pane on its own endpoint, so
+            // only active-endpoint rows (whose methods the client can
+            // send) get one.
+            let show_close_button = row.endpoint_id == *active_endpoint_id;
+            super::agent_sidebar::render_agent_row(
+                buffer,
+                rect,
+                &row.agent,
+                config,
+                working_phase,
+                show_close_button,
+            );
+            if show_close_button {
+                if let Some(close_rect) = super::agent_sidebar::agent_close_button_rect(rect) {
+                    hits.agent_close_buttons
+                        .push((close_rect, row.agent.pane_id.clone()));
+                }
+            }
             if row.stale {
                 buffer.set_style(
                     rect,

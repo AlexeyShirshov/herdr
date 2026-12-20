@@ -2148,6 +2148,27 @@ impl ClientShellState {
                     self.tab_press = Some(tab_press);
                     return;
                 }
+                // Agent close button: checked before the row click below
+                // so the two rightmost cells close the harness running in
+                // the pane (the pane and its shell stay alive) instead of
+                // focusing it. Servers without agent.close answer with the
+                // unsupported-method notice from push_endpoint_method.
+                let agent_close_pane_id = self
+                    .hits
+                    .agent_close_buttons
+                    .iter()
+                    .find(|(rect, _)| super::contains(*rect, point))
+                    .map(|(_, pane_id)| pane_id.clone());
+                if let Some(pane_id) = agent_close_pane_id {
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::AgentClose(crate::api::schema::AgentTarget {
+                            target: pane_id,
+                        }),
+                        outcome,
+                    );
+                    outcome.repaint = true;
+                    return;
+                }
                 if self.handle_endpoint_agent_click(point, outcome) {
                     return;
                 }

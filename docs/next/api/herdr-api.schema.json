@@ -1465,6 +1465,7 @@
             "blocked",
             "working",
             "idle",
+            "done",
             "unknown"
           ],
           "type": "string"
@@ -5613,6 +5614,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentWaitParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.close",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTarget"
             }
           },
           "required": [

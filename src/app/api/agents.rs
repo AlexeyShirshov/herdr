@@ -61,6 +61,43 @@ impl App {
         encode_success(id, ResponseResult::AgentInfo { agent })
     }
 
+    pub(super) fn handle_agent_close(&mut self, id: String, target: AgentTarget) -> String {
+        let resolved = match self.resolve_agent_target(&target.target) {
+            Ok(resolved) => resolved,
+            Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
+        };
+        let Some((runtime, _workspace_id)) = self.lookup_runtime(resolved.ws_idx, resolved.pane_id)
+        else {
+            return agent_not_found(id, &target.target);
+        };
+        let Some(shell_pid) = runtime.child_pid() else {
+            return encode_error(
+                id,
+                "agent_not_running",
+                format!("agent {} has no running pane process", target.target),
+            );
+        };
+        let Some(job) = crate::detect::foreground_job(shell_pid) else {
+            return encode_error(
+                id,
+                "agent_not_running",
+                format!("agent {} has no running foreground process", target.target),
+            );
+        };
+        let Some(pids) = agent_close_pids(shell_pid, &job) else {
+            return encode_error(
+                id,
+                "agent_not_running",
+                format!(
+                    "agent {} is not the foreground process in its pane",
+                    target.target
+                ),
+            );
+        };
+        terminate_agent_job(shell_pid, job.process_group_id, &pids);
+        encode_success(id, ResponseResult::Ok {})
+    }
+
     pub(super) fn handle_agent_rename(&mut self, id: String, params: AgentRenameParams) -> String {
         let agent = match self.rename_agent_target(&params.target, params.name) {
             Ok(agent) => agent,
@@ -448,6 +485,60 @@ fn agent_not_found(id: String, target: &str) -> String {
         "agent_not_found",
         format!("agent target {target} not found"),
     )
+}
+
+/// Processes to signal when closing a harness: every process in the
+/// pane's foreground job except the pane shell itself. The caller has
+/// already resolved the target as an agent terminal (that is how it got
+/// into the agents sidebar), so the foreground job is the harness; the
+/// only exclusion is the shell's own job, which means the harness is no
+/// longer running in the foreground.
+fn agent_close_pids(shell_pid: u32, job: &crate::platform::ForegroundJob) -> Option<Vec<u32>> {
+    if shell_pid == 0 || job.process_group_id == 0 || job.process_group_id == shell_pid {
+        return None;
+    }
+    let mut pids = job
+        .processes
+        .iter()
+        .map(|process| process.pid)
+        .filter(|pid| *pid != 0 && *pid != shell_pid)
+        .collect::<Vec<_>>();
+    pids.sort_unstable();
+    pids.dedup();
+    (!pids.is_empty()).then_some(pids)
+}
+
+/// Grace between asking the harness to exit and force-killing it.
+const AGENT_CLOSE_KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// Terminate a harness job (wrapper plus agent plus its children) while
+/// leaving the pane shell alive. Sends Terminate now; a helper thread
+/// re-checks that the same job is still in the foreground after the
+/// grace period and escalates to Kill for whatever is still running.
+fn terminate_agent_job(shell_pid: u32, process_group_id: u32, pids: &[u32]) {
+    crate::platform::signal_processes(pids, crate::platform::Signal::Terminate);
+    let spawned = crate::thread_spawn::spawn_named("herdr-agent-close", move || {
+        std::thread::sleep(AGENT_CLOSE_KILL_GRACE);
+        let Some(job) = crate::detect::foreground_job(shell_pid) else {
+            return;
+        };
+        if job.process_group_id != process_group_id {
+            return;
+        }
+        let Some(pids) = agent_close_pids(shell_pid, &job) else {
+            return;
+        };
+        tracing::info!(
+            shell_pid,
+            process_group_id,
+            pids = ?pids,
+            "agent harness ignored Terminate; sending Kill"
+        );
+        crate::platform::signal_processes(&pids, crate::platform::Signal::Kill);
+    });
+    if let Err(err) = spawned {
+        tracing::warn!(%err, "failed to spawn agent close escalation thread");
+    }
 }
 
 #[cfg(test)]
@@ -919,6 +1010,68 @@ mod tests {
             panic!("expected agent info response");
         };
         assert_eq!(agent.agent_status, AgentStatus::Idle);
+    }
+
+    fn foreground_process(pid: u32, name: &str) -> crate::platform::ForegroundProcess {
+        crate::platform::ForegroundProcess {
+            pid,
+            name: name.to_string(),
+            argv0: Some(name.to_string()),
+            argv: None,
+            cmdline: None,
+        }
+    }
+
+    #[test]
+    fn agent_close_pids_targets_foreground_job_but_never_the_shell() {
+        // The resolved target is already known to be an agent terminal,
+        // so the whole foreground job is the harness regardless of the
+        // process names in it.
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 200,
+            processes: vec![
+                foreground_process(200, "opencode"),
+                foreground_process(201, "opencode"),
+            ],
+        };
+        assert_eq!(agent_close_pids(100, &job), Some(vec![200, 201]));
+
+        // The shell's own job (prompt with nothing running) is not a harness.
+        let shell_job = crate::platform::ForegroundJob {
+            process_group_id: 100,
+            processes: vec![foreground_process(100, "bash")],
+        };
+        assert_eq!(agent_close_pids(100, &shell_job), None);
+
+        // The shell pid is filtered out even inside the job.
+        let mixed_job = crate::platform::ForegroundJob {
+            process_group_id: 200,
+            processes: vec![
+                foreground_process(100, "bash"),
+                foreground_process(200, "codex"),
+            ],
+        };
+        assert_eq!(agent_close_pids(100, &mixed_job), Some(vec![200]));
+    }
+
+    #[test]
+    fn agent_close_without_runtime_reports_not_found() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Pi), AgentState::Idle);
+        let target = app.public_pane_id(0, pane_id).unwrap();
+
+        let response =
+            app.handle_agent_close("req".into(), crate::api::schema::AgentTarget { target });
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(value["error"]["code"], "agent_not_found", "{value}");
     }
 
     #[test]
