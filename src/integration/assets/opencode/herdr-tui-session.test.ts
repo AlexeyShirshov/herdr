@@ -978,6 +978,24 @@ test("V2 counts a running subagent job as working and unread completion as done"
     { session_id: "a", title: "Alpha", state: "idle" },
     { session_id: "b", title: "Beta", state: "blocked" },
   ]);
+
+  // The child session ended its turn (idle) while a background shell job
+  // it launched is still running: the native footer still counts the
+  // subagent active, so the tab stays working.
+  tui.jobs.set("child", [{
+    kind: "shell", status: "running", sessionID: "child",
+    shellID: "sh-1", command: "sleep 60",
+  }]);
+  await waitFor(() => {
+    const latest = tabReportParams(tabReports().at(-1));
+    return Array.isArray(latest.tabs) &&
+      (latest.tabs as Array<{ state: string }>)[0]?.state === "working";
+  });
+  params = tabReportParams(tabReports().at(-1));
+  expect(params.tabs).toEqual([
+    { session_id: "a", title: "Alpha", state: "working" },
+    { session_id: "b", title: "Beta", state: "blocked" },
+  ]);
   dispose();
 });
 

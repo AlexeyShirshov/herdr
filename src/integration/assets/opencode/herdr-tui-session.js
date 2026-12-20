@@ -530,26 +530,34 @@ function setup(api) {
       const family = api.data.session.family?.(sessionID);
       if (Array.isArray(family) && family.length) members = family;
     } catch {}
-    for (const member of new Set([sessionID, ...members, ...descendantIDs(sessionID)])) {
+    const all = new Set([sessionID, ...members, ...descendantIDs(sessionID)]);
+    for (const member of all) {
       if (sessionBusy(member)) return true;
     }
-    return familyHasRunningJob(sessionID);
+    return familyHasRunningJob(all);
   }
 
   // The native footer counts a subagent active while it owns running jobs
   // even when every descendant session itself reports idle (an idle
-  // intermediate session waiting on a nested subagent). api.data.job.list
-  // is keyed by the owning session in the tree, so one running subagent
-  // job anywhere below the root means the family is still working.
-  function familyHasRunningJob(sessionID) {
-    try {
-      const jobs = api.data.job?.list?.(sessionID);
-      if (!Array.isArray(jobs)) return false;
-      return jobs.some((job) =>
-        job?.kind === "subagent" && (job.status === undefined || job.status === "running"));
-    } catch {
-      return false;
+  // intermediate session waiting on a nested subagent, or a subagent
+  // session that ended its turn while a background shell job it launched
+  // is still running). api.data.job.list is keyed by the owning session
+  // in the tree and the job kind varies (subagent, shell, ...), so any
+  // running job owned by any family member means still working.
+  function familyHasRunningJob(members) {
+    for (const member of members) {
+      let jobs;
+      try {
+        jobs = api.data.job?.list?.(member);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(jobs)) continue;
+      if (jobs.some((job) => job?.status === undefined || job?.status === "running")) {
+        return true;
+      }
     }
+    return false;
   }
 
   function selectedState() {
