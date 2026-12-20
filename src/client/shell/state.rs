@@ -7,7 +7,7 @@ const ENDPOINT_ERROR_TIMEOUT_SECS: u64 = 5;
 /// Single authoritative working-pulse step: every working glyph
 /// (parent agent, tab children, workspace/tab rollups, endpoint rows)
 /// advances one phase per step, derived only from elapsed time.
-pub(super) const WORKING_PULSE_STEP_MS: u128 = 1_000;
+pub(super) const WORKING_PULSE_STEP_MS: u128 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientShellKeybindingSource {
@@ -2142,7 +2142,7 @@ impl ClientShellState {
     /// the boundary cannot make glyphs alternate faster than the step.
     pub(crate) fn tick_working_pulse(&mut self, now: std::time::Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.started_at);
-        let phase = (elapsed.as_millis() / WORKING_PULSE_STEP_MS % 3) as usize;
+        let phase = (elapsed.as_millis() / WORKING_PULSE_STEP_MS % 10) as usize;
         let changed = phase != self.working_pulse_phase;
         self.working_pulse_phase = phase;
         changed && self.has_working_status()

@@ -671,7 +671,7 @@ fn spaces_hide_toggle_hides_workspaces_without_agents() {
 }
 
 #[test]
-fn working_pulse_tick_advances_every_1000ms() {
+fn working_pulse_tick_advances_every_100ms() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     let mut projected = snapshot();
     projected.workspaces[0].agent_status = AgentStatus::Working;
@@ -679,27 +679,27 @@ fn working_pulse_tick_advances_every_1000ms() {
     let t0 = state.started_at;
     assert!(!state.tick_working_pulse(t0));
     assert_eq!(state.working_pulse_phase, 0);
-    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(999)));
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(99)));
     assert_eq!(state.working_pulse_phase, 0);
-    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(1_000)));
+    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(100)));
     assert_eq!(state.working_pulse_phase, 1);
-    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(1_999)));
-    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(2_000)));
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(199)));
+    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(200)));
     assert_eq!(state.working_pulse_phase, 2);
-    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(3_000)));
+    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(1_000)));
     assert_eq!(state.working_pulse_phase, 0);
 
     // Going idle never resets the stored phase (it keeps tracking
     // elapsed time) and never repaints for the pulse.
-    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(4_000)));
+    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(1_100)));
     assert_eq!(state.working_pulse_phase, 1);
     let mut updated = state.snapshot.as_deref().expect("snapshot").clone();
     updated.workspaces[0].agent_status = AgentStatus::Idle;
     state.set_snapshot(Box::new(updated));
-    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(4_100)));
-    assert_eq!(state.working_pulse_phase, 1);
-    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(5_100)));
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(1_200)));
     assert_eq!(state.working_pulse_phase, 2);
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(2_300)));
+    assert_eq!(state.working_pulse_phase, 3);
 }
 
 #[test]
@@ -729,7 +729,7 @@ fn evicted_working_tabs_snapshot_stops_child_rows_and_pulse() {
         rows[0].tab_children[0].state,
         ClientShellAgentTabState::Working
     );
-    assert_eq!(rows[0].tab_children[0].glyph, '●');
+    assert_eq!(rows[0].tab_children[0].glyph, '⠹');
 
     // Integration disconnect: the server snapshot no longer carries the
     // tabs, so the children are gone even if the panel row lingers a beat.
@@ -745,14 +745,14 @@ fn evicted_working_tabs_snapshot_stops_child_rows_and_pulse() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     state.set_snapshot(Box::new(two_tab_snapshot(1)));
     let t0 = state.started_at;
-    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(1_000)));
+    assert!(state.tick_working_pulse(t0 + std::time::Duration::from_millis(100)));
     assert_eq!(state.working_pulse_phase, 1);
     state.set_snapshot(Box::new(disconnected.clone()));
     // No working status left: the stored phase keeps tracking elapsed
     // time but the pulse never asks for a repaint again.
-    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(2_000)));
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(200)));
     assert_eq!(state.working_pulse_phase, 2);
-    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(3_000)));
+    assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(1_000)));
     assert_eq!(state.working_pulse_phase, 0);
     assert!(!state.tick_working_pulse(t0 + std::time::Duration::from_millis(9_000)));
 
@@ -785,13 +785,14 @@ fn working_pulse_boundaries_drive_parent_child_and_rollup_glyphs() {
     state.set_snapshot(Box::new(live.clone()));
     let t0 = state.started_at;
     for (ms, phase, glyph) in [
-        (0_u128, 0_usize, '○'),
-        (999, 0, '○'),
-        (1_000, 1, '◐'),
-        (1_999, 1, '◐'),
-        (2_000, 2, '●'),
-        (2_999, 2, '●'),
-        (3_000, 0, '○'),
+        (0_u128, 0_usize, '⠋'),
+        (99, 0, '⠋'),
+        (100, 1, '⠙'),
+        (199, 1, '⠙'),
+        (200, 2, '⠹'),
+        (500, 5, '⠴'),
+        (999, 9, '⠏'),
+        (1_000, 0, '⠋'),
     ] {
         let _ = state.tick_working_pulse(t0 + std::time::Duration::from_millis(ms as u64));
         assert_eq!(state.working_pulse_phase, phase, "ms={ms}");

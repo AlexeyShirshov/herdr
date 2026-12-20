@@ -809,10 +809,11 @@ mod tests {
     }
 
     #[test]
-    fn working_pulse_phases_are_blue_circle_half_full() {
+    fn working_pulse_phases_are_standard_braille_frames() {
         use crate::api::schema::AgentStatus;
         use crate::config::StatusIndicatorStyle;
-        for (phase, glyph) in [(0, "○"), (1, "◐"), (2, "●"), (3, "○")] {
+        for (phase, glyph) in [(0, "⠋"), (1, "⠙"), (2, "⠹"), (5, "⠴"), (9, "⠏"), (10, "⠋")]
+        {
             assert_eq!(
                 super::super::status_icon_at(AgentStatus::Working, StatusIndicatorStyle::Dots, phase),
                 glyph,

@@ -200,13 +200,10 @@ fn status_dot(status: crate::api::schema::AgentStatus) -> &'static str {
     status_icon(status, crate::config::StatusIndicatorStyle::Dots)
 }
 
-/// Working pulse phases (variant C): empty → half → full, blue.
+/// Standard braille spinner frames for the working indicator, blue.
 pub(super) fn working_pulse_glyph(phase: usize) -> &'static str {
-    match phase % 3 {
-        0 => "○",
-        1 => "◐",
-        _ => "●",
-    }
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    FRAMES[phase % FRAMES.len()]
 }
 
 pub(super) fn status_icon_at(
