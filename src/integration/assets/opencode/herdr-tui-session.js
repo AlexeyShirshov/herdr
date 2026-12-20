@@ -1,7 +1,7 @@
 // installed by herdr
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // HERDR_INTEGRATION_ID=opencode-tui
-// HERDR_INTEGRATION_VERSION=13
+// HERDR_INTEGRATION_VERSION=14
 
 import net from "node:net";
 
@@ -828,7 +828,14 @@ function setup(api) {
       } catch {
         outcome = "failed";
       }
-      await sendTabsReport({ request_id: requestID, outcome });
+      const result = { request_id: requestID, outcome };
+      // A result report is fire-once by contract with the client (its focus
+      // deadline expires into "OpenCode tab unavailable"), so a socket
+      // timeout under load must not abandon it: resend once with a fresh
+      // seq. The server keeps the first result if this one races it.
+      if (!await sendTabsReport(result) && !tabStopped) {
+        await sendTabsReport(result);
+      }
     }).catch(() => {});
   }
 

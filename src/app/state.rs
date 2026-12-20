@@ -843,6 +843,16 @@ impl AgentTabsSnapshot {
                 return Err("missing result request id");
             }
         }
+        // A focus result rides one snapshot, but the client only sees
+        // snapshots at render cadence while the plugin keeps polling
+        // result-less snapshots right behind it. Preserve the latest
+        // result for this binding until a newer one replaces it, or the
+        // confirmation is lost before any client snapshot carries it.
+        let result = params.result.clone().or_else(|| {
+            stored
+                .filter(|previous| previous.binding_id == params.binding_id)
+                .and_then(|previous| previous.result.clone())
+        });
         Ok(AgentTabsSnapshot {
             instance_id: params.instance_id.clone(),
             binding_id: params.binding_id.clone(),
@@ -857,7 +867,7 @@ impl AgentTabsSnapshot {
                     state: tab.state,
                 })
                 .collect(),
-            result: params.result.clone(),
+            result,
         })
     }
 }
@@ -1481,6 +1491,53 @@ mod tests {
             .expect("new binding snapshot");
         assert_eq!(accepted2.binding_id, "bind-2");
         assert_eq!(accepted2.tabs[0].session_id, "sess-c");
+    }
+
+    #[test]
+    fn agent_tabs_result_survives_later_resultless_report_same_binding() {
+        use crate::api::schema::{AgentTabFocusOutcome, AgentTabFocusResult};
+
+        let live = ("inst-1".to_string(), "bind-1".to_string());
+        let mut with_result = agent_tabs_params(
+            5,
+            "bind-1",
+            vec![("sess-a", "Alpha"), ("sess-b", "Beta")],
+            Some("sess-b"),
+        );
+        with_result.result = Some(AgentTabFocusResult {
+            request_id: "req-1".into(),
+            outcome: AgentTabFocusOutcome::Focused,
+        });
+        let accepted =
+            AgentTabsSnapshot::accept(&with_result, Some(&live), None).expect("valid snapshot");
+        assert_eq!(
+            accepted.result.as_ref().map(|r| r.request_id.as_str()),
+            Some("req-1")
+        );
+
+        // The plugin polls and sends result-less snapshots right after the
+        // result; the server must not clobber the result before a client
+        // snapshot has carried it.
+        let follow_up = agent_tabs_params(
+            6,
+            "bind-1",
+            vec![("sess-a", "Alpha"), ("sess-b", "Beta")],
+            Some("sess-b"),
+        );
+        let accepted = AgentTabsSnapshot::accept(&follow_up, Some(&live), Some(&accepted))
+            .expect("valid follow-up snapshot");
+        assert_eq!(
+            accepted.result.as_ref().map(|r| r.request_id.as_str()),
+            Some("req-1"),
+            "result-less report must preserve the pending focus result"
+        );
+
+        // A fresh binding starts clean: no carry-over across owners.
+        let live2 = ("inst-1".to_string(), "bind-2".to_string());
+        let reconnected = agent_tabs_params(1, "bind-2", vec![("sess-b", "Beta")], Some("sess-b"));
+        let accepted2 = AgentTabsSnapshot::accept(&reconnected, Some(&live2), Some(&accepted))
+            .expect("new binding snapshot");
+        assert!(accepted2.result.is_none());
     }
 
     #[test]

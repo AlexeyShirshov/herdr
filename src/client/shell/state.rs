@@ -1441,7 +1441,10 @@ impl ClientShellState {
         self.agent_tab_focus_pending = Some(PendingAgentTabFocus {
             generation,
             request_id: request_id.clone(),
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+            // The click -> plugin -> server -> snapshot chain can legitimately
+            // take seconds under load (single tab reports have taken ~5s);
+            // expiring earlier discards a result that was already stored.
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
             target: target.clone(),
         });
         let sent = self.push_endpoint_method_with_kind(

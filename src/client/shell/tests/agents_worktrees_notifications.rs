@@ -1847,7 +1847,7 @@ fn agent_tab_focus_times_out_and_late_result_does_not_focus() {
     assert!(state.agent_tab_focus_pending.is_some());
 
     let mut outcome = ClientShellInput::default();
-    let after_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let after_deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
     assert!(state.tick_agent_tab_focus(after_deadline, &mut outcome));
     assert!(state.agent_tab_focus_pending.is_none());
     assert!(state.endpoint_error.is_some());
