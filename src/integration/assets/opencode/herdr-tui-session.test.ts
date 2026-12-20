@@ -8,6 +8,7 @@ let importCounter = 0;
 let holdConnections = false;
 let failConnections = false;
 let grantTabBinding = false;
+let dropNextTabResultReport = false;
 const connections: Array<() => void> = [];
 const subscriptionClients: Array<{ pushData: (text: string) => void }> = [];
 const subscriptionRequests: unknown[] = [];
@@ -46,6 +47,12 @@ mock.module("node:net", () => ({
             stateWaiters.shift()?.();
           }
           requestWaiters.shift()?.();
+          if (dropNextTabResultReport && request.method === "pane.report_agent_tabs" &&
+              isRecord(request.params) && request.params.result !== undefined) {
+            dropNextTabResultReport = false;
+            queueMicrotask(() => client.emit("close"));
+            return;
+          }
           queueMicrotask(() => client.emit("data"));
         },
         setTimeout() {},
@@ -78,6 +85,7 @@ beforeEach(() => {
   holdConnections = false;
   failConnections = false;
   grantTabBinding = false;
+  dropNextTabResultReport = false;
   connections.length = 0;
   subscriptionClients.length = 0;
   subscriptionRequests.length = 0;
@@ -1045,6 +1053,38 @@ test("V2 answers failed for a closed tab and never calls focus", async () => {
     .map(tabReportParams)
     .find((params) => params.result?.request_id === "req-2");
   expect(failed?.result).toEqual({ request_id: "req-2", outcome: "failed" });
+  dispose();
+});
+
+test("V2 retries a focus result report whose delivery fails", async () => {
+  grantTabBinding = true;
+  const plugin = await loadPlugin();
+  const tui = v2TabsApi();
+  const dispose = await plugin.setup(tui.api);
+  activeDisposers.push(dispose);
+  await waitFor(() => tabReports().length > 0);
+  // The socket drops the first result report without an ack (the 500ms
+  // settle timeout under load); the result must be resent, not abandoned,
+  // or the client times out with "OpenCode tab unavailable".
+  dropNextTabResultReport = true;
+  tui.pushSubscription({
+    event: "pane.agent_tab_focus_requested",
+    data: {
+      pane_id: "test:p1", instance_id: tui.subscriptionInstanceID(),
+      binding_id: "test-binding", session_id: "b", request_id: "req-retry",
+    },
+  });
+  await waitFor(() => tabReports().filter(
+    (report) => tabReportParams(report).result?.request_id === "req-retry",
+  ).length >= 2);
+  const results = tabReports()
+    .map(tabReportParams)
+    .filter((params) => params.result?.request_id === "req-retry");
+  expect(results).toHaveLength(2);
+  expect(results[0].result).toEqual({ request_id: "req-retry", outcome: "focused" });
+  expect(results[1].result).toEqual({ request_id: "req-retry", outcome: "focused" });
+  expect(results[1].seq as number).toBeGreaterThan(results[0].seq as number);
+  expect(tui.focusCalls).toEqual(["b"]);
   dispose();
 });
 
